@@ -94,7 +94,10 @@ idx_t HiveScanInfo::GetPartitionKeyIndex(const string &name) const {
 shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientContext &context) const {
 	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
 	if (!partitions) {
-		if (partition_keys.empty() || catalog_name.empty()) {
+		if (projection) {
+			// Athena ignores the registered partitions of such a table
+			partitions = make_shared_ptr<const vector<GluePartitionInfo>>(projection->Derive(context));
+		} else if (partition_keys.empty() || catalog_name.empty()) {
 			// unpartitioned, or a hive_scan that was given none
 			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
 		} else {
@@ -416,17 +419,29 @@ void HiveMultiFileList::PlanListings() const {
 	if (planned) {
 		return;
 	}
-	planned = true;
 	if (scan_info->partition_keys.empty()) {
+		planned = true;
 		listing_jobs.push_back(ListingJob {true, {}});
 		return;
 	}
+	auto partitions = scan_info->Partitions(client_context);
+	auto indexes = PartitionIndexes();
+	if (scan_info->projection) {
+		// derived partitions exist whether or not data does: too many of them would list S3 for hours
+		Value max_partitions;
+		if (client_context.TryGetCurrentSetting("glue_projection_max_partitions", max_partitions) &&
+		    !max_partitions.IsNull() && indexes->size() > max_partitions.GetValue<idx_t>()) {
+			throw InvalidInputException("Scan of Glue table '%s' would list %d derived partitions after pruning, more "
+			                            "than glue_projection_max_partitions (%d); filter on the partition columns or "
+			                            "raise the setting",
+			                            scan_info->Describe(), indexes->size(), max_partitions.GetValue<idx_t>());
+		}
+	}
+	planned = true;
 	// the partitions below the table root can be listed together
 	auto root = ComparableLocation(scan_info->root_location);
 	vector<idx_t> below_root;
 	vector<idx_t> elsewhere;
-	auto partitions = scan_info->Partitions(client_context);
-	auto indexes = PartitionIndexes();
 	for (auto partition_index : *indexes) {
 		auto location = ComparableLocation((*partitions)[partition_index].location);
 		// a location with an empty segment below the root ('t//p=x') holds files the root listing leaves out
