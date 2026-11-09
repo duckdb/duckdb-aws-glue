@@ -1,0 +1,117 @@
+# name: test/sql/hive/dml/insert/insert_partition_projection_undo.test
+# description: a failed INSERT into a table with Athena partition projection leaves no files behind, in <key>=<value> directories or under a storage.location.template below or outside the table location
+# group: [insert]
+
+require httpfs
+
+require parquet
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+require-env GLUE_TEST_DB
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}',
+    DEFAULT_SCHEMA '{GLUE_TEST_DB}'
+);
+
+statement ok
+SET enable_external_file_cache=false;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pw_undo_keys;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pw_undo_below;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pw_undo_outside;
+
+# each table's files go below the directory of its name: <key>=<value> directories, a template below the table
+# location, a template outside it
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pw_undo_keys (id INTEGER, p INTEGER) PARTITIONED BY (p)
+WITH (
+    location = '{DEFAULT_S3_LOCATION}/{TEST_DIR}/pw_undo_keys',
+    'projection.enabled' = 'true',
+    'projection.p.type' = 'integer',
+    'projection.p.range' = '0,2'
+);
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pw_undo_below (id INTEGER, p INTEGER) PARTITIONED BY (p)
+WITH (
+    location = '{DEFAULT_S3_LOCATION}/{TEST_DIR}/pw_undo_below',
+    'projection.enabled' = 'true',
+    'projection.p.type' = 'integer',
+    'projection.p.range' = '0,2',
+    'storage.location.template' = '{DEFAULT_S3_LOCATION}/{TEST_DIR}/pw_undo_below/data/v${p}'
+);
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pw_undo_outside (id INTEGER, p INTEGER) PARTITIONED BY (p)
+WITH (
+    location = '{DEFAULT_S3_LOCATION}/{TEST_DIR}/pw_undo_outside_table',
+    'projection.enabled' = 'true',
+    'projection.p.type' = 'integer',
+    'projection.p.range' = '0,2',
+    'storage.location.template' = '{DEFAULT_S3_LOCATION}/{TEST_DIR}/pw_undo_outside/v${p}'
+);
+
+foreach table pw_undo_keys pw_undo_below pw_undo_outside
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.{table} SELECT i, i % 3 FROM range(9) t(i);
+
+query I
+SELECT count(DISTINCT split_part(parse_filename(file), '_', 1)) FROM glob('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{table}/**');
+----
+1
+
+# files are written and closed before the row the projection refuses: with a small flush threshold and one open file,
+# a small INSERT does what one into many partitions does at the defaults
+statement ok
+SET partitioned_write_flush_threshold = 1000;
+
+statement ok
+SET partitioned_write_max_open_files = 1;
+
+statement error
+INSERT INTO my_datalake.{GLUE_TEST_DB}.{table} SELECT i, CASE WHEN i = 99999 THEN 7 ELSE i % 3 END FROM range(100000) t(i);
+----
+<REGEX>:Invalid Input Error: Glue table '[^']*\.pw_undo_\w+': partition value 7 of 'p' is not one its projection derives \(projection\.p\.range = 0,2\)\s*
+
+statement ok
+RESET partitioned_write_flush_threshold;
+
+statement ok
+RESET partitioned_write_max_open_files;
+
+query I
+SELECT count(DISTINCT split_part(parse_filename(file), '_', 1)) FROM glob('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{table}/**');
+----
+1
+
+query II
+SELECT count(*), count(DISTINCT p) FROM my_datalake.{GLUE_TEST_DB}.{table};
+----
+9	3
+
+# so the statement can be run again
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.{table} SELECT i, i % 3 FROM range(9) t(i);
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.{table};
+----
+18
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.{table};
+
+endloop

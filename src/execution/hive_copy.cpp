@@ -117,7 +117,9 @@ unique_ptr<GlobalSinkState> GlueHiveCopy::GetGlobalSinkState(ClientContext &cont
 		write.write_id = write_id;
 		write.database_name = table_info.schema_name;
 		write.table_name = table_info.name;
-		write.location = location;
+		// the copy's target: a projected table's location template can put it outside the table location
+		write.location = file_path;
+		StringUtil::RTrim(write.location, "/");
 		if (info) {
 			// CREATE TABLE AS
 			auto overwrite = GlueSchemaEntry::ParseCreateTableOptions(context, info->Base()).overwrite;
