@@ -256,11 +256,22 @@ static constexpr idx_t GLUE_DEFAULT_PARTITION_SEGMENTS = 8;
 //! The maximum Glue accepts for Segment::TotalSegments
 static constexpr idx_t GLUE_MAX_PARTITION_SEGMENTS = 10;
 
+//! Tags the exception we throw when Glue refuses a GetPartitions expression (see IsPartitionExpressionRejected)
+static constexpr const char *PARTITION_EXPRESSION_REJECTED = "glue_partition_expression_rejected";
+
+unordered_map<string, string> GlueAPI::PartitionExpressionRejectedInfo() {
+	return {{PARTITION_EXPRESSION_REJECTED, "true"}};
+}
+
+bool GlueAPI::IsPartitionExpressionRejected(const ErrorData &error) {
+	return error.Type() == ExceptionType::INVALID_INPUT && error.ExtraInfo().count(PARTITION_EXPRESSION_REJECTED);
+}
+
 //! One GetPartitions request for segment 'segment_number' of a table (the whole table when 'total_segments' is 1):
 //! appends the page at 'next_token' to 'result' and returns the token of the next page, empty after the last one
 static Aws::String FetchPartitionPage(Aws::Glue::GlueClient &client, const GlueCatalog &catalog,
-                                      const string &database_name, const string &table_name, int segment_number,
-                                      int total_segments, const Aws::String &next_token,
+                                      const string &database_name, const string &table_name, const string &expression,
+                                      int segment_number, int total_segments, const Aws::String &next_token,
                                       vector<GluePartitionInfo> &result) {
 	Aws::Glue::Model::GetPartitionsRequest request;
 	SetCatalogId(request, catalog);
@@ -273,12 +284,26 @@ static Aws::String FetchPartitionPage(Aws::Glue::GlueClient &client, const GlueC
 		segment.SetTotalSegments(total_segments);
 		request.SetSegment(segment);
 	}
+	if (!expression.empty()) {
+		request.SetExpression(expression);
+	}
 	if (!next_token.empty()) {
 		request.SetNextToken(next_token);
 	}
 	auto outcome = client.GetPartitions(request);
 	if (!outcome.IsSuccess()) {
-		ThrowGlueError(outcome, StringUtil::Format("GetPartitions '%s.%s'", database_name, table_name));
+		auto error_type = outcome.GetError().GetErrorType();
+		// InvalidState: a partition value Glue can't compare with the literal, e.g. __HIVE_DEFAULT_PARTITION__
+		if (!expression.empty() && (error_type == Aws::Glue::GlueErrors::INVALID_INPUT ||
+		                            error_type == Aws::Glue::GlueErrors::INVALID_STATE)) {
+			throw InvalidInputException(
+			    GlueAPI::PartitionExpressionRejectedInfo(),
+			    StringUtil::Format("Glue GetPartitions '%s.%s' refused the expression '%s': %s (%s)", database_name,
+			                       table_name, expression, ToStdString(outcome.GetError().GetMessage()),
+			                       ToStdString(outcome.GetError().GetExceptionName())));
+		}
+		ThrowGlueError(outcome, StringUtil::Format("GetPartitions '%s.%s'%s", database_name, table_name,
+		                                           expression.empty() ? "" : " (" + expression + ")"));
 	}
 	auto &partitions = outcome.GetResult();
 	for (auto &partition : partitions.GetPartitions()) {
@@ -375,7 +400,8 @@ private:
 			                    false, state.injected_error == "ThrottlingException");
 		}
 		return FetchPartitionPage(state.client, state.catalog, segment.table.database_name, segment.table.table_name,
-		                          segment.number, state.total_segments, next_token, segment.partitions);
+		                          segment.table.expression, segment.number, state.total_segments, next_token,
+		                          segment.partitions);
 	}
 
 private:
@@ -499,11 +525,13 @@ void GlueAPI::GetPartitionsOfTables(ClientContext &context, GlueCatalog &catalog
 }
 
 vector<GluePartitionInfo> GlueAPI::GetPartitions(ClientContext &context, GlueCatalog &catalog,
-                                                 const string &database_name, const string &table_name) {
+                                                 const string &database_name, const string &table_name,
+                                                 const string &expression) {
 	vector<GluePartitionLoad> tables(1);
 	auto &table = tables[0];
 	table.database_name = database_name;
 	table.table_name = table_name;
+	table.expression = expression;
 	auto error = FetchPartitionsOfTables(context, catalog, tables, string());
 	if (!table.partitions) {
 		if (table.error.HasError()) {
