@@ -1,0 +1,286 @@
+# name: test/sql/hive/hive_scan/scan_partitioned/test_partition_prefetch_strategy.test
+# description: glue_table_metadata_prefetch_strategy: 'eager' loads the partitions of every partitioned table a statement scans at once; 'none' leaves each scan to load its own table with its filters sent to Glue. Either way a scan reads the same partitions
+# group: [scan_partitioned]
+
+require httpfs
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}'
+);
+
+statement error
+SET glue_table_metadata_prefetch_strategy = 'lazy';
+----
+glue_table_metadata_prefetch_strategy is 'eager' or 'none', not 'lazy'
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.pps_s;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.pps_b;
+
+statement ok
+CREATE TABLE my_datalake.default.pps_s (id INTEGER, amount INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.default.pps_s VALUES (1, 10, 'd1'), (2, 20, 'd1'), (1, 30, 'd2'), (3, 40, 'd2'), (2, 50, 'd3'), (4, 60, 'd3');
+
+statement ok
+CREATE TABLE my_datalake.default.pps_b (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.default.pps_b VALUES (1, 'd1'), (2, 'd2');
+
+statement ok
+CALL enable_logging('GlueScan', storage := 'memory');
+
+#---------------------------------------------------------------------------
+# which tables a statement prefetches
+#---------------------------------------------------------------------------
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'none';
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+0	2
+
+# 'eager' named explicitly is the default, and RESET goes back to it
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'eager';
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'none';
+
+statement ok
+RESET glue_table_metadata_prefetch_strategy;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+# the value is read without regard to case
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'NONE';
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+0	2
+
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'Eager';
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+# one partitioned table: there is nothing to prefetch either way
+statement ok
+RESET glue_table_metadata_prefetch_strategy;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s WHERE dt = 'd1';
+----
+2
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+0	1
+
+#---------------------------------------------------------------------------
+# plan shapes that scan one table more than once with different filters: the rows are the same under either strategy
+#---------------------------------------------------------------------------
+foreach strategy eager none
+
+statement ok
+SET glue_table_metadata_prefetch_strategy = '{strategy}';
+
+# an uncorrelated subquery: its average is over every partition, not only the outer scan's
+query II
+SELECT id, amount FROM my_datalake.default.pps_s
+WHERE dt = 'd3' AND amount > (SELECT avg(amount) FROM my_datalake.default.pps_s) ORDER BY ALL;
+----
+2	50
+4	60
+
+query II
+SELECT dt, count(*) FROM (
+    SELECT * FROM my_datalake.default.pps_s WHERE dt = 'd1'
+    UNION ALL SELECT * FROM my_datalake.default.pps_s WHERE dt = 'd3')
+GROUP BY dt ORDER BY dt;
+----
+d1	2
+d3	2
+
+# a correlated NOT EXISTS: the inner scan filters on other partitions than the outer one
+query I
+SELECT o.id FROM my_datalake.default.pps_s o
+WHERE o.dt = 'd3' AND NOT EXISTS (SELECT 1 FROM my_datalake.default.pps_s i WHERE i.id = o.id AND i.dt < o.dt)
+ORDER BY ALL;
+----
+4
+
+query I
+SELECT count(*) FROM my_datalake.default.pps_s a JOIN my_datalake.default.pps_s b USING (id) WHERE a.dt = 'd2';
+----
+3
+
+# a materialized CTE, scanned once, each use filtering a different partition
+query II
+WITH c AS MATERIALIZED (SELECT * FROM my_datalake.default.pps_s)
+SELECT (SELECT sum(amount) FROM c WHERE dt = 'd1'), (SELECT sum(amount) FROM c WHERE dt = 'd3');
+----
+30	110
+
+# a CTE read twice below a LIMIT, which the planner inlines into two scans
+query III
+WITH c AS (SELECT id, amount, dt FROM my_datalake.default.pps_s WHERE dt = 'd2')
+SELECT * FROM (SELECT * FROM c UNION ALL SELECT * FROM c LIMIT 10) ORDER BY ALL;
+----
+1	30	d2
+1	30	d2
+3	40	d2
+3	40	d2
+
+endloop
+
+
+#---------------------------------------------------------------------------
+# a scan whose list Glue filtered lists each partition it reads, whatever
+# hive_partition_listing_threshold says: listing the table location instead would
+# return the files of the partitions Glue left out of the list
+#---------------------------------------------------------------------------
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'none';
+
+statement ok
+SET hive_partition_listing_threshold = 1;
+
+statement ok
+CALL enable_logging('GlueScan', storage := 'memory');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+SELECT dt, count(*) FROM my_datalake.default.pps_s WHERE dt = 'd2' GROUP BY dt;
+----
+d2	2
+
+# the scan listed its partition, not the table location the threshold asks for
+query I
+SELECT detail FROM duckdb_logs_parsed('GlueScan') WHERE event = 'plan';
+----
+partitions
+
+# with the complete list the threshold decides again, and one partition read reaches it
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'eager';
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+SELECT dt, count(*) FROM my_datalake.default.pps_s WHERE dt = 'd2' GROUP BY dt;
+----
+d2	2
+
+query I
+SELECT detail FROM duckdb_logs_parsed('GlueScan') WHERE event = 'plan';
+----
+root
+
+statement ok
+SET glue_table_metadata_prefetch_strategy = 'none';
+
+statement ok
+RESET hive_partition_listing_threshold;
+
+#---------------------------------------------------------------------------
+# an IN of one literal, which the optimizer rewrites to a comparison
+#---------------------------------------------------------------------------
+query I
+SELECT count(*) FROM my_datalake.default.pps_s WHERE dt IN ('d2');
+----
+2
+
+statement ok
+RESET glue_table_metadata_prefetch_strategy;
+
+statement ok
+DROP TABLE my_datalake.default.pps_s;
+
+statement ok
+DROP TABLE my_datalake.default.pps_b;

@@ -1,5 +1,5 @@
 # name: benchmark/heavily_partitioned_table_filter_pushdown.benchmark
-# description: heavily_partitioned_table.benchmark with glue_partition_filter_pushdown on, so Glue returns only the 20 partitions read
+# description: heavily_partitioned_table.benchmark with glue_table_metadata_prefetch_strategy 'none', so Glue returns only the 20 partitions read
 # group: [file_pruning_benchmarks]
 
 name Read 20 of 300 partitions of a heavily partitioned hive table, filtered in Glue
@@ -67,7 +67,7 @@ SET debug_fs_delay_mean_ms=20;
 run
 SET enable_external_file_cache=false;
 SET debug_fs_delay_mean_ms=20;
-SET glue_partition_filter_pushdown = true;
+SET glue_table_metadata_prefetch_strategy = 'none';
 SELECT sum(value)
 FROM my_datalake.default.many_partitioned_tables
 WHERE dt in (

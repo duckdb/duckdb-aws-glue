@@ -126,7 +126,7 @@ shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientConte
 			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
 		} else {
 			GlueScanEvent event(Describe(), scan_id, "partitions");
-			partitions = HiveQueryCache::Get(context)->Partitions().Get(context, *this);
+			partitions = FetchPartitions(context);
 			event.partitions = partitions->size();
 			event.Finish();
 			DUCKDB_LOG(context, GlueScanLogType, event);
@@ -140,6 +140,11 @@ void HiveScanInfo::SetPartitionExpression(string expression) const {
 	if (!partitions) {
 		partition_expression = std::move(expression);
 	}
+}
+
+string HiveScanInfo::PartitionExpression() const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	return partition_expression;
 }
 
 bool HiveScanInfo::PartitionsFiltered() const {
@@ -496,11 +501,12 @@ void HiveMultiFileList::PlanListings() const {
 	auto partition_requests = below_root.size();
 	bool list_root;
 	auto threshold = ListingThreshold(client_context);
-	if (threshold.IsValid()) {
-		list_root = below_root.size() >= threshold.GetIndex();
-	} else if (scan_info->PartitionsFiltered()) {
-		// Glue returned only the partitions read, so the root's other partitions, and its pages, are unknown
+	if (scan_info->PartitionsFiltered()) {
+		// Glue returned only the partitions read, so listing the table location would return the files of the ones it
+		// left out. Ahead of hive_partition_listing_threshold, which counts partitions and cannot know this
 		list_root = false;
+	} else if (threshold.IsValid()) {
+		list_root = below_root.size() >= threshold.GetIndex();
 	} else {
 		list_root = root_pages < partition_rounds ||
 		            (root_pages == partition_rounds && partition_requests >= ROOT_REQUESTS_SAVED * root_pages);
@@ -1551,14 +1557,6 @@ static void RetainFileFilter(MultiFilePushdownInfo &pushdown_info, unique_ptr<Ex
 	retained->push_back(std::move(filter));
 }
 
-static bool GluePartitionFilterPushdownEnabled(ClientContext &context) {
-	Value setting;
-	if (context.TryGetCurrentSetting("glue_partition_filter_pushdown", setting) && !setting.IsNull()) {
-		return BooleanValue::Get(setting);
-	}
-	return false;
-}
-
 unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientContext &context, MultiFileList &files,
                                                                      const MultiFileOptions &options,
                                                                      MultiFilePushdownInfo &pushdown_info,
@@ -1583,12 +1581,17 @@ unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientConte
 	// first use of the partitions, loaded here with the filters known; the ones Glue can evaluate go with the request
 	unordered_set<idx_t> pruning_filters;
 	unordered_set<idx_t> decided_filters;
-	if (!info.PartitionsLoaded() && GluePartitionFilterPushdownEnabled(context)) {
+	unordered_set<idx_t> glue_filters;
+	if (!info.PartitionsLoaded() && !HivePartitionCache::PrefetchEnabled(context)) {
 		info.SetPartitionExpression(
-		    GluePartitionExpression(info, pushdown_info.table_index, projections, filters, pruning_filters));
+		    GluePartitionExpression(info, pushdown_info.table_index, projections, filters, glue_filters));
 	}
 	auto candidates = hive_list.PartitionIndexes();
 	auto partitions = info.Partitions(context);
+	if (info.PartitionsFiltered()) {
+		// the partitions Glue left out are not in the list, so the pruner cannot report the filters that pruned them
+		pruning_filters = std::move(glue_filters);
+	}
 	HivePartitionPruner pruner(context, info, *partitions, pushdown_info.table_index, projections);
 	auto partitions_to_read = pruner.PartitionsToRead(*candidates, filters, pruning_filters, decided_filters);
 	AddPruningFiltersToExtraInfo(pushdown_info.extra_info, filters, pruning_filters);

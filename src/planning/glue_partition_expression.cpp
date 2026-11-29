@@ -1,5 +1,6 @@
 #include "planning/glue_partition_expression.hpp"
 
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -14,6 +15,17 @@ namespace duckdb {
 
 //! The longest expression GetPartitions accepts
 static constexpr idx_t GLUE_MAX_PARTITION_EXPRESSION_LENGTH = 2048;
+
+//! Words Glue's expression parser reserves, which it does not read as a column name: Glue refuses a filter on a
+//! partition key named like one, so it is not sent
+static const case_insensitive_set_t GLUE_RESERVED_KEYWORDS = {
+    "AS",      "BY",      "DO",      "IS",      "IN",       "OR",       "ON",       "ALL",    "AND",
+    "ANY",     "KEY",     "NOT",     "SET",     "ASC",      "TOP",      "END",      "DESC",   "INTO",
+    "NULL",    "LIKE",    "DROP",    "JOIN",    "LEFT",     "FROM",     "OPEN",     "CASE",   "WHEN",
+    "THEN",    "ELSE",    "SOME",    "FULL",    "WITH",     "TABLE",    "WHERE",    "USING",  "UNION",
+    "GROUP",   "BEGIN",   "INDEX",   "INNER",   "LIMIT",    "OUTER",    "ORDER",    "RIGHT",  "DELETE",
+    "CREATE",  "SELECT",  "OFFSET",  "EXISTS",  "HAVING",   "INSERT",   "UPDATE",   "VALUES", "ESCAPE",
+    "PRIMARY", "NATURAL", "REPLACE", "BETWEEN", "TRUNCATE", "DISTINCT", "INTERSECT"};
 
 namespace {
 
@@ -51,6 +63,9 @@ optional_ptr<const string> GlueFilterWriter::PartitionKeyOf(const Expression &ex
 			continue;
 		}
 		auto &key = info.partition_keys[projection.partition_key_index];
+		if (GLUE_RESERVED_KEYWORDS.find(key) != GLUE_RESERVED_KEYWORDS.end()) {
+			return nullptr;
+		}
 		for (auto c : key) {
 			if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '_') {
 				return nullptr;

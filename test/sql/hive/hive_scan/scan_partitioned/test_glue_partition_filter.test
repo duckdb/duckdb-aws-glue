@@ -1,5 +1,5 @@
 # name: test/sql/hive/hive_scan/scan_partitioned/test_glue_partition_filter.test
-# description: With glue_partition_filter_pushdown, GetPartitions returns only the partitions the filters match
+# description: With glue_table_metadata_prefetch_strategy 'none', GetPartitions returns only the partitions the filters on the partition keys match
 # group: [scan_partitioned]
 
 # EXPLAIN shows the partitions Glue returned as the second number of 'Scanning Files'.
@@ -30,7 +30,7 @@ INSERT INTO my_datalake.default.gpf_orders VALUES
     (4, '2024-01-02', 2), (5, '2024-01-03', 1), (6, '2024-01-03', 2);
 
 #---------------------------------------------------------------------------
-# off by default: Glue returns every partition and DuckDB prunes on their values
+# 'eager' by default: every partition is fetched and the scan prunes on their values
 #---------------------------------------------------------------------------
 query I
 SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02' ORDER BY id;
@@ -44,7 +44,7 @@ EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02';
 physical_plan	<REGEX>:.*Scanning Files: 2/6.*
 
 statement ok
-SET glue_partition_filter_pushdown = true;
+SET glue_table_metadata_prefetch_strategy = 'none';
 
 #---------------------------------------------------------------------------
 # filters Glue applies
@@ -144,7 +144,7 @@ EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE '2024-01-02' < dt;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
-# the partition filter goes to Glue, the filter on a data column stays in DuckDB
+# only the filter on the partition key is sent, not the one on a data column
 query I
 SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02' AND id > 3 ORDER BY id;
 ----
@@ -167,7 +167,7 @@ EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2023-12-31';
 physical_plan	<REGEX>:.*Scanning Files: 0/0.*
 
 #---------------------------------------------------------------------------
-# filters Glue does not get: every partition is fetched and DuckDB prunes on the partition values
+# filters that are not sent: every partition is fetched and the scan prunes on the partition values
 #---------------------------------------------------------------------------
 # a function of the key
 query I
@@ -274,7 +274,83 @@ EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE n = 1.5;
 physical_plan	<REGEX>:.*Scanning Files: 0/6.*
 
 #---------------------------------------------------------------------------
-# a NULL partition value: Glue compares the string Hive stores for it
+# integer partition keys, the year/month/day layout: the values are compared as
+# numbers, not as strings
+#---------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_ymd;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_ymd (id INTEGER, y INTEGER, m INTEGER, d INTEGER) PARTITIONED BY (y, m, d);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_ymd VALUES (1, 2024, 1, 5), (2, 2024, 1, 15), (3, 2024, 2, 1), (4, 2025, 1, 5);
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_ymd WHERE y = 2024 AND m = 1 AND d = 15;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
+
+# numerically: '5' is not above '10', though it is as a string
+query I
+SELECT id FROM my_datalake.default.gpf_ymd WHERE y = 2024 AND d >= 10;
+----
+2
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_ymd WHERE y = 2024 AND d >= 10;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
+
+query I
+SELECT id FROM my_datalake.default.gpf_ymd WHERE m IN (1, 2) AND y = 2024 ORDER BY id;
+----
+1
+2
+3
+
+query I
+SELECT id FROM my_datalake.default.gpf_ymd WHERE d BETWEEN 5 AND 15 AND y = 2024 ORDER BY id;
+----
+1
+2
+
+statement ok
+DROP TABLE my_datalake.default.gpf_ymd;
+
+#---------------------------------------------------------------------------
+# a partition key named like a word Glue's expression parser reserves: that filter
+# is not sent, while the filter on the other key still is
+#---------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_keyword;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_keyword (id INTEGER, "values" VARCHAR, dt VARCHAR) PARTITIONED BY ("values", dt);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_keyword VALUES (1, 'a', 'd1'), (2, 'b', 'd1'), (3, 'a', 'd2');
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_keyword WHERE "values" = 'a';
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/3.*
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_keyword WHERE dt = 'd1';
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/2.*
+
+query I
+SELECT id FROM my_datalake.default.gpf_keyword WHERE "values" = 'a' AND dt = 'd2';
+----
+3
+
+statement ok
+DROP TABLE my_datalake.default.gpf_keyword;
+
+#---------------------------------------------------------------------------
+# a NULL partition value, which Glue holds as a string and compares as one
 #---------------------------------------------------------------------------
 statement ok
 INSERT INTO my_datalake.default.gpf_orders VALUES (7, NULL, NULL);
@@ -300,7 +376,185 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt IS NULL;
 7
 
 #---------------------------------------------------------------------------
-# a DATE key is compared as a date
+# integer widths and every comparison
+#---------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_cov_i;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_cov_i (id INTEGER, t TINYINT, s SMALLINT, n INTEGER, b BIGINT) PARTITIONED BY (t, s, n, b);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_cov_i VALUES
+  (1, -5, -300, -70000, -5000000000), (2, 0, 0, 0, 0), (3, 5, 300, 70000, 5000000000);
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE t = 5;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE s < 0;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE n >= 0;
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/2.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE b <> 0;
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/2.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE b IN (-5000000000, 5000000000);
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/2.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE n BETWEEN -70000 AND 0;
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/2.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE 0 > s;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
+
+query I
+SELECT id FROM my_datalake.default.gpf_cov_i WHERE t <= 0 AND s >= -300 AND n < 70000 AND b <> 0 ORDER BY id;
+----
+1
+
+statement ok
+DROP TABLE my_datalake.default.gpf_cov_i;
+
+#---------------------------------------------------------------------------
+# literals a string key cannot carry to Glue
+#---------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_cov_s;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_cov_s (id INTEGER, k VARCHAR) PARTITIONED BY (k);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_cov_s VALUES (1, 'plain'), (2, 'back\slash'), (3, 'café'), (4, 'zed');
+
+# a backslash: not sent, the scan prunes
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_s WHERE k = 'back\slash';
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/4.*
+
+# non-ASCII is fine for equality, but not for a range
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_s WHERE k = 'café';
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_s WHERE k > 'café';
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/4.*
+
+query I
+SELECT id FROM my_datalake.default.gpf_cov_s WHERE k > 'd' ORDER BY id;
+----
+1
+4
+
+statement ok
+DROP TABLE my_datalake.default.gpf_cov_s;
+
+#---------------------------------------------------------------------------
+# an integer key with a NULL partition
+#---------------------------------------------------------------------------
+# the rows are the same whether the request filters the partitions or the scan does: AWS Glue
+# answers these filters and leaves the NULL partition out, while moto refuses them, so against
+# moto every partition is fetched and pruned by the scan
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_cov_n;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_cov_n (id INTEGER, n INTEGER) PARTITIONED BY (n);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_cov_n VALUES (1, 1), (2, 2), (3, NULL);
+
+query I
+SELECT id FROM my_datalake.default.gpf_cov_n WHERE n = 2;
+----
+2
+
+query I
+SELECT id FROM my_datalake.default.gpf_cov_n WHERE n <> 1 ORDER BY id;
+----
+2
+
+query I
+SELECT id FROM my_datalake.default.gpf_cov_n WHERE n >= 1 ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM my_datalake.default.gpf_cov_n WHERE n IS NULL;
+----
+3
+
+statement ok
+DROP TABLE my_datalake.default.gpf_cov_n;
+
+#---------------------------------------------------------------------------
+# IS NULL and IS NOT NULL are not sent: Glue's own IS NULL operator answers with no
+# partition at all, and the '__HIVE_DEFAULT_PARTITION__' literal that would match the
+# NULL partition is refused on a key that is not a string
+#---------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_nulls;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_nulls (id INTEGER, k VARCHAR) PARTITIONED BY (k);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_nulls VALUES (1, 'a'), (2, 'b'), (3, NULL);
+
+query I
+SELECT id FROM my_datalake.default.gpf_nulls WHERE k IS NULL;
+----
+3
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_nulls WHERE k IS NULL;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/3.*
+
+query I
+SELECT id FROM my_datalake.default.gpf_nulls WHERE k IS NOT NULL ORDER BY id;
+----
+1
+2
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_nulls WHERE k IS NOT NULL;
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/3.*
+
+# <> also returns the NULL partition, which the scan then prunes: NULL <> 'a' is not true
+query I
+SELECT id FROM my_datalake.default.gpf_nulls WHERE k <> 'a' ORDER BY id;
+----
+2
+
+statement ok
+DROP TABLE my_datalake.default.gpf_nulls;
+
+#---------------------------------------------------------------------------
+# a DATE key: Glue reads a partition value as a date and compares it, so the filter
+# is sent, as long as the literal is one Glue reads as a date too
 #---------------------------------------------------------------------------
 statement ok
 DROP TABLE IF EXISTS my_datalake.default.gpf_dates;
@@ -332,7 +586,9 @@ EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d BETWEEN DATE '2024-0
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
-# a date Glue does not read as one (BC) stays with DuckDB
+# literals Glue does not read as a date are not sent, so every partition is
+# fetched and the scan filters on the values: a BC date, and a year of more
+# than four digits. Every other date DuckDB writes is ten characters and goes
 query I
 SELECT count(*) FROM my_datalake.default.gpf_dates WHERE d < DATE '0100-01-01 (BC)';
 ----
@@ -342,6 +598,32 @@ query II
 EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d < DATE '0100-01-01 (BC)';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/3.*
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d > DATE '10000-01-01';
+----
+physical_plan	<REGEX>:.*Scanning Files: 0/3.*
+
+# a year below 1000 is written with leading zeros, so it is ten characters and goes
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d = DATE '0024-03-07';
+----
+physical_plan	<REGEX>:.*Scanning Files: 0/0.*
+
+# the partition value need not be written the way the literal is: Glue reads both as
+# dates and compares those, so a padded literal matches a value stored without padding
+statement ok
+CALL glue_add_partition('my_datalake.default.gpf_dates', {d: '2024-3-3'});
+
+query I
+SELECT d FROM glue_partitions('my_datalake.default.gpf_dates') WHERE d = DATE '2024-03-03';
+----
+2024-03-03
+
+query II
+EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d = DATE '2024-03-03';
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 statement ok
 DROP TABLE my_datalake.default.gpf_dates;
@@ -421,6 +703,63 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-tar
 ----
 1
 
+#---------------------------------------------------------------------------
+# the table sample is kept per partition list, not per table: it holds each
+# partition's size by its index in the scan's list, and the same index means a
+# different partition in the list another filter returned
+#---------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_skew;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_skew (id INTEGER, pad VARCHAR, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_skew SELECT range, md5(range::VARCHAR), 'big' FROM range(4000);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_skew VALUES (1, 'y', 'small');
+
+# the footers of the files read would answer exactly, leaving the sample unused
+statement ok
+SET hive_footer_statistics_max_files = 0;
+
+# each scan is estimated from the partition it reads, not from the one the other scan measured
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_skew WHERE dt = 'big'
+UNION ALL SELECT id FROM my_datalake.default.gpf_skew WHERE dt = 'small';
+----
+physical_plan	<REGEX>:.*~4,000 rows.*~1 row.*
+
+statement ok
+RESET hive_footer_statistics_max_files;
+
+statement ok
+DROP TABLE my_datalake.default.gpf_skew;
+
+#---------------------------------------------------------------------------
+# a filtered scan's plan still binds again after a serializer round trip, which is
+# what the optimizers that copy a plan do
+#---------------------------------------------------------------------------
+statement ok
+SET debug_verify_serializer = true;
+
+query II
+SELECT dt, count(*) FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-02' GROUP BY dt;
+----
+2024-01-02	2
+
+query I
+SELECT count(*) FROM (
+    SELECT id FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-01'
+    UNION ALL
+    SELECT id FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-03');
+----
+4
+
+statement ok
+SET debug_verify_serializer = false;
+
 # partitions the connection cached already are used as they are, without asking Glue again
 statement ok
 SET glue_metadata_cache_scope = 'connection';
@@ -452,21 +791,26 @@ DROP TABLE my_datalake.default.gpf_counts;
 #---------------------------------------------------------------------------
 # Glue refusing the expression: the scan fetches every partition and applies the filter to their values
 #---------------------------------------------------------------------------
-# moto refuses to compare the string Hive stores for a NULL partition with an integer; AWS may not
-statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_refused;
+# scripts/glue_fault_proxy.py refuses every GetPartitions expression on a table named fault_refused_expression*
+require-env GLUE_FAULT_ENDPOINT
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_refused (id INTEGER, n INTEGER) PARTITIONED BY (n);
+DROP TABLE IF EXISTS my_datalake.default.fault_refused_expression_gpf;
 
 statement ok
-INSERT INTO my_datalake.default.gpf_refused VALUES (1, 1), (2, 2), (3, NULL);
+CREATE TABLE my_datalake.default.fault_refused_expression_gpf (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.default.fault_refused_expression_gpf VALUES (1, 'a'), (2, 'b'), (3, NULL);
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as gpf_fault (TYPE glue, ENDPOINT '{GLUE_FAULT_ENDPOINT}');
 
 statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT id FROM my_datalake.default.gpf_refused WHERE n = 2;
+SELECT id FROM gpf_fault.default.fault_refused_expression_gpf WHERE dt = 'b';
 ----
 2
 
@@ -481,7 +825,8 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_refused a, my_datalake.default.gpf_refused b WHERE a.n = 2 AND b.n = 2;
+SELECT count(*) FROM gpf_fault.default.fault_refused_expression_gpf a, gpf_fault.default.fault_refused_expression_gpf b
+WHERE a.dt = 'b' AND b.dt = 'b';
 ----
 1
 
@@ -490,5 +835,39 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-tar
 ----
 2
 
+# a segmented fetch sends the expression in every segment: a refusal still falls back to fetching all partitions
 statement ok
-DROP TABLE my_datalake.default.gpf_refused;
+SET glue_get_partitions_segments = 4;
+
+query I
+SELECT id FROM gpf_fault.default.fault_refused_expression_gpf WHERE dt = 'b';
+----
+2
+
+statement ok
+RESET glue_get_partitions_segments;
+
+# EXPLAIN does not report a refused expression's filters as the ones that pruned partitions. The table holds only
+# the partition the filter keeps, so the scan's own pruning has nothing to report either and the line is left out
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.fault_refused_expression_one;
+
+statement ok
+CREATE TABLE my_datalake.default.fault_refused_expression_one (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.default.fault_refused_expression_one VALUES (1, 'b'), (2, 'b');
+
+query II
+EXPLAIN SELECT id FROM gpf_fault.default.fault_refused_expression_one WHERE dt = 'b';
+----
+physical_plan	<!REGEX>:.*File Filters.*
+
+statement ok
+DROP TABLE my_datalake.default.fault_refused_expression_one;
+
+statement ok
+DETACH gpf_fault;
+
+statement ok
+DROP TABLE my_datalake.default.fault_refused_expression_gpf;

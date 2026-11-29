@@ -32,6 +32,9 @@ public:
 	//! before then is destroyed with its bind data, and its table is not prefetched
 	void RegisterScan(const shared_ptr<const HiveScanInfo> &scan);
 	void Clear();
+	//! glue_table_metadata_prefetch_strategy is 'eager': the first scan to need partitions loads them for the
+	//! statement's other tables as well. With 'none' each scan loads its own table, with its filters sent to Glue
+	static bool PrefetchEnabled(ClientContext &context);
 
 private:
 	using Loader = std::function<shared_ptr<const vector<GluePartitionInfo>>()>;

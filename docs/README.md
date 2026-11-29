@@ -574,14 +574,32 @@ region and endpoint; for `ATTACH ':'` the account Glue reports) for `glue_partit
 `prefetch`, its `detail` naming how many tables it fetched and why the others were not.
 `SET glue_partition_load_parallelism = 1` turns the prefetch off.
 
-With `SET glue_partition_filter_pushdown = true`, the filters on the partition columns that Glue can evaluate are
-given to `GetPartitions` as its `Expression`, so Glue returns only the partitions they match: comparisons (`=`, `<>`,
-`<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`) of a string, integer or date partition key with a constant, combined with `AND`
-and `OR`. String ranges are given only for ASCII literals, where Glue and DuckDB order strings the same. Other filters
-are applied to the partition values Glue returns, as before, and an expression Glue refuses falls back to fetching all
-partitions. Two scans of a table with different filters then make two `GetPartitions` calls, and `EXPLAIN` counts only
-the partitions Glue returned. A scan with a filtered partition list lists each partition it reads instead of the table root, whose other partitions it does not know, and partitions the metadata cache holds already are used without a filtered request. The setting is off by default: with it on, a partition registered at a location inside
-another partition's location is not yet accounted for when the filter leaves it out.
+`SET glue_table_metadata_prefetch_strategy = 'none'` turns the prefetch off (the default is `'eager'`) and instead
+sends the query's filters on the partition columns with the Glue `GetPartitions` request, so that Glue returns only
+the partitions they match.
+
+Partition key types supported: `VARCHAR`, `DATE`, and `TINYINT`, `SMALLINT`, `INTEGER` and `BIGINT`, so a
+`year`/`month`/`day` key declared as an integer is included.
+
+Filters supported: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN` against a constant of the key's type, any
+number of them combined with `AND` and `OR`.
+
+Not sent to Glue, and applied to the partition values Glue returns instead:
+
+- partition keys of any other type: `TIMESTAMP`, `DOUBLE`, `BOOLEAN`, ...
+- a `DATE` against a literal Glue does not read as one, such as a BC date or a year of more than four digits
+- a partition key named like a word Glue's expression parser reserves (`order`, `key`, `end`, ...)
+- `IS NULL` and `IS NOT NULL`
+- a range against a string literal that is not ASCII
+- filters Glue has no equivalent for, such as `LIKE` or a function of the key
+- every filter, when together they would exceed the 2048 characters Glue accepts
+
+Nothing is lost by a filter staying behind, and an expression Glue refuses falls back to fetching every partition.
+
+Two scans of a table with different filters make two `GetPartitions` calls; with the same filter they share one. A
+partition list the metadata cache holds already is used as it is, without a filtered request. `EXPLAIN` counts only
+the partitions Glue returned, and a scan with a filtered list lists each partition it reads instead of listing the
+table location once.
 
 ## Inspecting tables
 

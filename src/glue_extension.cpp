@@ -48,6 +48,14 @@ static void SetHiveFooterStatisticsMaxFiles(ClientContext &context, SetScope sco
 	}
 }
 
+static void CheckTableMetadataPrefetchStrategy(ClientContext &context, SetScope scope, Value &parameter) {
+	if (!parameter.IsNull() && !StringUtil::CIEquals(parameter.ToString(), "eager") &&
+	    !StringUtil::CIEquals(parameter.ToString(), "none")) {
+		throw InvalidInputException("glue_table_metadata_prefetch_strategy is 'eager' or 'none', not '%s'",
+		                            parameter.ToString());
+	}
+}
+
 static void InitAWSAPI() {
 	// Should only be called once, and databases can load the extension concurrently
 	static std::once_flag initialized;
@@ -61,11 +69,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	auto &instance = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(instance);
 
-	config.AddExtensionOption("glue_partition_filter_pushdown",
-	                          "Give the filters a query has on the partition columns of a Hive table to Glue, so that "
-	                          "GetPartitions returns only the partitions they match instead of all of them. Default "
-	                          "false.",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption("glue_table_metadata_prefetch_strategy",
+	                          "'eager' (default): the first scan of a statement to need partitions loads the "
+	                          "partitions of every partitioned Glue table the statement scans "
+	                          "(glue_partition_load_parallelism at a time), unfiltered. 'none': each scan loads its "
+	                          "table's partitions when it first needs them, and the filters on partition keys that "
+	                          "Glue can evaluate go with the GetPartitions request, so Glue returns only the "
+	                          "partitions they match.",
+	                          LogicalType::VARCHAR, Value("eager"), CheckTableMetadataPrefetchStrategy);
 	config.AddExtensionOption(
 	    "glue_network_calls_via_duckdb",
 	    "Route the Glue API calls of the AWS SDK through DuckDB's HTTP layer (httpfs) instead "

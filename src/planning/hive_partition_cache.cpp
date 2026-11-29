@@ -209,9 +209,17 @@ bool HivePartitionCache::PrefetchBatch(ClientContext &context, GlueCatalog &cata
 	return loaded == loads.size();
 }
 
+bool HivePartitionCache::PrefetchEnabled(ClientContext &context) {
+	Value setting;
+	if (!context.TryGetCurrentSetting("glue_table_metadata_prefetch_strategy", setting) || setting.IsNull()) {
+		DBConfig::GetConfig(context).TryGetCurrentSetting("glue_table_metadata_prefetch_strategy", setting);
+	}
+	return setting.IsNull() || StringUtil::Lower(setting.ToString()) != "none";
+}
+
 void HivePartitionCache::Prefetch(ClientContext &context, const vector<shared_ptr<const HiveScanInfo>> &scans) {
 	auto parallelism = GetIdxSetting(context, "glue_partition_load_parallelism");
-	if (parallelism <= 1) {
+	if (parallelism <= 1 || !PrefetchEnabled(context)) {
 		return;
 	}
 	// per catalog, one scan of each table no cache holds

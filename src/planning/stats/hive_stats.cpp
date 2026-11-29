@@ -284,7 +284,13 @@ string HiveScanInfo::CacheKey() const {
 static shared_ptr<const HiveTableSample> SampleTable(ClientContext &context, const MultiFileBindData &bind_data,
                                                      const HiveMultiFileList &hive_list) {
 	auto &info = hive_list.ScanInfo();
-	auto entry = HiveQueryCache::Get(context)->GetSample(info.CacheKey());
+	auto key = info.CacheKey();
+	if (!info.partition_keys.empty()) {
+		// the sample keeps partition sizes by index into the scan's partitions: one sample per partition list
+		info.Partitions(context);
+		key += "\x1f" + info.PartitionExpression();
+	}
+	auto entry = HiveQueryCache::Get(context)->GetSample(key);
 	annotated_lock_guard<annotated_mutex> guard(entry->lock);
 	if (!entry->sample) {
 		GlueScanEvent event(info.Describe(), info.scan_id, "sample");
