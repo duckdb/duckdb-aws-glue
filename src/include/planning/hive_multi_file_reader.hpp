@@ -7,6 +7,7 @@
 #include "duckdb/common/named_parameter_map.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/profiler.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -159,7 +160,10 @@ private:
 	};
 	//! Decide the listings from the partitions to read (once, under the lock)
 	void PlanListings() const;
-	void ListRoot(const vector<idx_t> &partitions) const;
+	//! Continues the recursive listing of the table root: fetches pages only until it adds a data file (of one of
+	//! 'partitions' when the table is partitioned), then takes the rest of the pages already fetched. Returns false
+	//! once the listing is done, so a scan that stops early (LIMIT) stops the listing too
+	bool ListRootUntilFile(const vector<idx_t> &partitions) const;
 	//! Lists the directories of 'partition_indexes' in parallel
 	void ListPartitions(const vector<idx_t> &partition_indexes) const;
 	//! The files of the partitions the fetched pages of the root listing hold completely, fetching more only until
@@ -195,6 +199,14 @@ private:
 	mutable vector<ListingJob> listing_jobs;
 	//! The next entry of 'listing_jobs' to run
 	mutable idx_t next_job = 0;
+	//! Whether 'listing_jobs[next_job]' has started, when it started and how many files the list had then
+	mutable bool job_started = false;
+	mutable Profiler job_timer;
+	mutable idx_t job_files_before = 0;
+	//! Where the root listing of the running job has got to in the query's listing of the root
+	mutable MultiFileListScanData root_scan;
+	//! The partitions the running root listing reads
+	mutable unordered_set<idx_t> root_reading;
 	//! The paths already in 'expanded_files'
 	mutable unordered_set<string> listed_files;
 	//! ComparableLocation of a registered partition location to its index in HiveScanInfo::Partitions(): the first

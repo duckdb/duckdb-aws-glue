@@ -623,49 +623,87 @@ void HiveMultiFileList::AddFile(OpenFileInfo file, optional_idx partition_index)
 	expanded_files.push_back(std::move(file));
 }
 
-void HiveMultiFileList::ListRoot(const vector<idx_t> &partitions) const {
+bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const {
 	auto root = scan_info->root_location;
 	StringUtil::RTrim(root, "/");
 	if (root.empty()) {
 		throw InvalidInputException("Hive table '%s' has no location", scan_info->Describe());
 	}
-	// one recursive listing of the root: on S3 a flat ListObjectsV2 over the prefix, 1000 keys per request, continued
-	// from the pages the sample fetched
-	vector<OpenFileInfo> files;
-	HiveQueryCache::Get(client_context)
-	    ->ReadDirectoryListing(client_context, root, CacheListings(client_context, *scan_info),
-	                           [&](MultiFileList &listing) { files = listing.GetAllFiles(); });
-	unordered_set<idx_t> reading;
-	auto all = scan_info->Partitions(client_context);
-	for (auto partition_index : partitions) {
-		auto &partition = (*all)[partition_index];
-		if (partition.values.size() != scan_info->partition_keys.size()) {
-			throw InvalidInputException("Partition [%s] of Hive table '%s' has %d values but the table has %d "
-			                            "partition keys",
-			                            StringUtil::Join(partition.values, ", "), scan_info->Describe(),
-			                            partition.values.size(), scan_info->partition_keys.size());
+	bool partitioned = !scan_info->partition_keys.empty();
+	shared_ptr<const vector<GluePartitionInfo>> all;
+	if (partitioned) {
+		all = scan_info->Partitions(client_context);
+		if (root_scan.current_file_idx == DConstants::INVALID_INDEX) {
+			root_reading.clear();
+			for (auto partition_index : partitions) {
+				auto &partition = (*all)[partition_index];
+				if (partition.values.size() != scan_info->partition_keys.size()) {
+					throw InvalidInputException("Partition [%s] of Hive table '%s' has %d values but the table has "
+					                            "%d partition keys",
+					                            StringUtil::Join(partition.values, ", "), scan_info->Describe(),
+					                            partition.values.size(), scan_info->partition_keys.size());
+				}
+				root_reading.insert(partition_index);
+			}
 		}
-		reading.insert(partition_index);
+		BuildPartitionLocations();
 	}
-	BuildPartitionLocations();
 	auto root_prefix = root + "/";
 	auto comparable_size = ComparableLocation(root).size() + 1;
 	PathFilterEvaluator path_evaluator(client_context, path_filters);
-	lock_guard<mutex> guard(scan_info->file_partitions_lock);
-	for (auto &file : files) {
+	auto add_listed_file = [&](OpenFileInfo &file) {
+		if (!partitioned) {
+			if (IsDataFile(file, root_prefix) && path_evaluator.Matches(file.path)) {
+				AddFile(std::move(file), optional_idx());
+			}
+			return;
+		}
 		if (!IsRootListedDataFile(file, root_prefix, comparable_size, *all) || !path_evaluator.Matches(file.path)) {
-			continue;
+			return;
 		}
 		auto partition_index = OwningPartition(file.path, comparable_size);
 		if (!partition_index.IsValid()) {
-			continue;
+			return;
 		}
-		ThrowIfLocationShared(partition_index.GetIndex(), reading);
-		if (!reading.count(partition_index.GetIndex())) {
-			continue;
+		ThrowIfLocationShared(partition_index.GetIndex(), root_reading);
+		if (!root_reading.count(partition_index.GetIndex())) {
+			return;
 		}
+		lock_guard<mutex> guard(scan_info->file_partitions_lock);
 		AddFile(std::move(file), partition_index);
+	};
+	// One recursive listing of the root: on S3 a flat ListObjectsV2 over the prefix, 1000 keys per request, each
+	// request starting where the last one ended. It is read a page at a time rather than to the end, so the scan
+	// reads the first file once its page is listed, and a scan that stops early does not list the rest of the table.
+	// The listing is the query's (shared with the sample and other scans), and continues the pages they fetched.
+	bool listing_done = false;
+	auto files_before = expanded_files.size();
+	HiveQueryCache::Get(client_context)
+	    ->ReadDirectoryListing(client_context, root, CacheListings(client_context, *scan_info),
+	                           [&](MultiFileList &listing) {
+		                           if (root_scan.current_file_idx == DConstants::INVALID_INDEX) {
+			                           listing.InitializeScan(root_scan);
+		                           }
+		                           OpenFileInfo file;
+		                           root_scan.scan_type = MultiFileListScanType::ALWAYS_FETCH;
+		                           while (expanded_files.size() == files_before) {
+			                           if (!listing.Scan(root_scan, file)) {
+				                           listing_done = true;
+				                           return;
+			                           }
+			                           add_listed_file(file);
+		                           }
+		                           // the rest of the page that held the file
+		                           root_scan.scan_type = MultiFileListScanType::FETCH_IF_AVAILABLE;
+		                           while (listing.Scan(root_scan, file)) {
+			                           add_listed_file(file);
+		                           }
+	                           });
+	if (listing_done) {
+		root_scan = MultiFileListScanData();
+		root_reading.clear();
 	}
+	return !listing_done;
 }
 
 bool HiveMultiFileList::ExpandNextPath() const {
@@ -676,43 +714,38 @@ bool HiveMultiFileList::ExpandNextPath() const {
 	}
 	// a listing that fails is not done: the next expansion tries it again
 	auto &job = listing_jobs[next_job];
-	GlueScanEvent event(scan_info->Describe(), scan_info->scan_id, "listing");
-	auto files_before = expanded_files.size();
-	string mode;
-	if (scan_info->partition_keys.empty()) {
-		if (scan_info->root_location.empty()) {
-			throw InvalidInputException("Hive table '%s' has no location", scan_info->Describe());
-		}
-		vector<OpenFileInfo> listed;
-		ListDataFiles(client_context, CacheListings(client_context, *scan_info), scan_info->root_location,
-		              scan_info->file_secret, listed);
-		PathFilterEvaluator path_evaluator(client_context, path_filters);
-		for (auto &file : listed) {
-			if (!path_evaluator.Matches(file.path)) {
-				continue;
+	bool partitioned = !scan_info->partition_keys.empty();
+	if (!job_started) {
+		if (partitioned) {
+			auto partitions = scan_info->Partitions(client_context);
+			for (auto partition_index : job.partitions) {
+				scan_info->VerifyConsistentPartitionSerDe((*partitions)[partition_index]);
 			}
-			AddFile(std::move(file), optional_idx());
 		}
-		mode = "table";
+		job_started = true;
+		job_timer.Start();
+		job_files_before = expanded_files.size();
+	}
+	string mode;
+	if (job.root) {
+		// the root is listed a page at a time: the job is done once its listing is
+		if (ListRootUntilFile(job.partitions)) {
+			return true;
+		}
+		mode = partitioned ? "root" : "table";
 	} else {
-		auto partitions = scan_info->Partitions(client_context);
-		for (auto partition_index : job.partitions) {
-			scan_info->VerifyConsistentPartitionSerDe((*partitions)[partition_index]);
-		}
-		if (job.root) {
-			ListRoot(job.partitions);
-			mode = "root";
-		} else {
-			ListPartitions(job.partitions);
-			mode = "partition";
-		}
+		ListPartitions(job.partitions);
+		mode = "partition";
 	}
 	next_job++;
-	if (!scan_info->partition_keys.empty()) {
+	job_started = false;
+	job_timer.End();
+	GlueScanEvent event(scan_info->Describe(), scan_info->scan_id, "listing");
+	if (partitioned) {
 		event.partitions_read = job.partitions.size();
 	}
-	event.files = expanded_files.size() - files_before;
-	event.Finish();
+	event.files = expanded_files.size() - job_files_before;
+	event.duration_ms = job_timer.Elapsed() * 1000;
 	event.detail = mode;
 	DUCKDB_LOG(client_context, GlueScanLogType, event);
 	return true;
