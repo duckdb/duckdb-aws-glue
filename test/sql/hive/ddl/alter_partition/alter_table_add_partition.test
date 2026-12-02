@@ -152,7 +152,7 @@ CALL glue_add_partition('my_datalake.{GLUE_TEST_DB}.orders_add', {dt: '2016-07-0
 query I
 CALL glue_add_partition('my_datalake.{GLUE_TEST_DB}.orders_add', {dt: '2016-07-01', country: 'IN'}, location := NULL);
 ----
-{DEFAULT_S3_LOCATION}/{TEST_DIR}/default/orders_add/dt=2016-07-01/country=IN
+{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/orders_add/dt=2016-07-01/country=IN
 
 statement ok
 CALL glue_drop_partition('my_datalake.{GLUE_TEST_DB}.orders_add', {dt: '2016-07-01', country: 'IN'});
