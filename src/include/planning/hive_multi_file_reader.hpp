@@ -92,6 +92,8 @@ struct HiveScanInfo : public TableFunctionInfo {
 	//! optimizer first asks, once per query and table, or per scan when path-filtered
 	unique_ptr<MultiFileBindData> FooterStatisticsBindData(ClientContext &context,
 	                                                       const MultiFileBindData &bind_data) const;
+	//! Whether the partitions are the ones registered in Glue: a partitioned Glue table without partition projection
+	bool UsesGluePartitions() const;
 	//! The partitions of the table: given at bind (hive_scan), derived from the projection, or fetched from Glue on
 	//! first use and shared with every scan of the table in the query. Never replaced, so indexes into it stay valid
 	shared_ptr<const vector<GluePartitionInfo>> Partitions(ClientContext &context) const;

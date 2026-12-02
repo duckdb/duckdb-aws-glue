@@ -91,21 +91,25 @@ idx_t HiveScanInfo::GetPartitionKeyIndex(const string &name) const {
 	return DConstants::INVALID_INDEX;
 }
 
+bool HiveScanInfo::UsesGluePartitions() const {
+	return !projection && !catalog_name.empty() && !partition_keys.empty();
+}
+
 shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientContext &context) const {
 	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
 	if (!partitions) {
-		if (projection) {
-			// Athena ignores the registered partitions of such a table
-			partitions = make_shared_ptr<const vector<GluePartitionInfo>>(projection->Derive(context));
-		} else if (partition_keys.empty() || catalog_name.empty()) {
-			// unpartitioned, or a hive_scan that was given none
-			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
-		} else {
+		if (UsesGluePartitions()) {
 			GlueScanEvent event(Describe(), scan_id, "partitions");
 			partitions = HiveQueryCache::Get(context)->Partitions().Get(context, *this);
 			event.partitions = partitions->size();
 			event.Finish();
 			DUCKDB_LOG(context, GlueScanLogType, event);
+		} else if (projection) {
+			// Athena ignores the registered partitions of such a table
+			partitions = make_shared_ptr<const vector<GluePartitionInfo>>(projection->Derive(context));
+		} else {
+			// unpartitioned, or a hive_scan that was given none
+			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
 		}
 	}
 	return partitions;
@@ -1327,7 +1331,7 @@ TableFunction BindHiveScan(ClientContext &context, shared_ptr<HiveScanInfo> scan
 	                                  nullptr, bound_function, empty_ref);
 	HiveScanInfoScope scope(scan_info);
 	bind_data = scan_function.bind(context, bind_input, return_types, names);
-	if (!scan_info->catalog_name.empty() && !scan_info->partition_keys.empty()) {
+	if (scan_info->UsesGluePartitions()) {
 		HiveQueryCache::Get(context)->Partitions().RegisterScan(scan_info);
 	}
 	scan_function.SetName("hive_scan");

@@ -46,7 +46,7 @@ statement ok
 SET redact_http_logs = false;
 
 statement ok
-CALL enable_logging('HTTP', storage := 'memory');
+CALL enable_logging(['HTTP', 'GlueScan'], storage := 'memory');
 
 #---------------------------------------------------------------------------
 # enum x integer: the cross product of the keys' values, at <key>=<value> below the table location
@@ -91,6 +91,54 @@ SELECT id, region, hour FROM my_datalake.{GLUE_TEST_DB}.pp_events ORDER BY id;
 query I
 SELECT api FROM glue_calls() WHERE api = 'GetPartitions';
 ----
+
+# nor when the statement reads other partitioned tables, whose partitions are loaded together
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pp_reg_a;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pp_reg_b;
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pp_reg_a (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pp_reg_a VALUES (1, 'x'), (2, 'y');
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pp_reg_b (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pp_reg_b VALUES (1, 'x'), (2, 'y');
+
+# an earlier test's throttled prefetch would otherwise skip this one
+statement ok
+SET glue_partition_load_cooldown = 0;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*)
+FROM my_datalake.{GLUE_TEST_DB}.pp_events
+JOIN my_datalake.{GLUE_TEST_DB}.pp_reg_a USING (id)
+JOIN my_datalake.{GLUE_TEST_DB}.pp_reg_b USING (id);
+----
+2
+
+query TT
+SELECT "table", detail FROM duckdb_logs_parsed('GlueScan') WHERE event = 'prefetch';
+----
+{GLUE_TEST_DB}.pp_reg_a, {GLUE_TEST_DB}.pp_reg_b	loaded 2 of 2 tables
+
+statement ok
+RESET glue_partition_load_cooldown;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pp_reg_a;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pp_reg_b;
 
 # a projected partition without files holds no rows, a value outside the range is not an error
 query I
