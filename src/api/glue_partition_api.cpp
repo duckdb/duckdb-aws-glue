@@ -8,6 +8,7 @@
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 
@@ -256,23 +257,12 @@ static constexpr idx_t GLUE_DEFAULT_PARTITION_SEGMENTS = 8;
 //! The maximum Glue accepts for Segment::TotalSegments
 static constexpr idx_t GLUE_MAX_PARTITION_SEGMENTS = 10;
 
-//! Tags the exception we throw when Glue refuses a GetPartitions expression (see IsPartitionExpressionRejected)
-static constexpr const char *PARTITION_EXPRESSION_REJECTED = "glue_partition_expression_rejected";
-
-unordered_map<string, string> GlueAPI::PartitionExpressionRejectedInfo() {
-	return {{PARTITION_EXPRESSION_REJECTED, "true"}};
-}
-
-bool GlueAPI::IsPartitionExpressionRejected(const ErrorData &error) {
-	return error.Type() == ExceptionType::INVALID_INPUT && error.ExtraInfo().count(PARTITION_EXPRESSION_REJECTED);
-}
-
 //! One GetPartitions request for segment 'segment_number' of a table (the whole table when 'total_segments' is 1):
 //! appends the page at 'next_token' to 'result' and returns the token of the next page, empty after the last one
 static Aws::String FetchPartitionPage(Aws::Glue::GlueClient &client, const GlueCatalog &catalog,
                                       const string &database_name, const string &table_name, const string &expression,
                                       int segment_number, int total_segments, const Aws::String &next_token,
-                                      vector<GluePartitionInfo> &result) {
+                                      string &rejected_reason, vector<GluePartitionInfo> &result) {
 	Aws::Glue::Model::GetPartitionsRequest request;
 	SetCatalogId(request, catalog);
 	request.SetDatabaseName(database_name);
@@ -293,14 +283,14 @@ static Aws::String FetchPartitionPage(Aws::Glue::GlueClient &client, const GlueC
 	auto outcome = client.GetPartitions(request);
 	if (!outcome.IsSuccess()) {
 		auto error_type = outcome.GetError().GetErrorType();
-		// InvalidState: a partition value Glue can't compare with the literal, e.g. __HIVE_DEFAULT_PARTITION__
+		// InvalidInput: Glue cannot parse the expression. InvalidState: a partition holds a value that does not match
+		// the key's type, such as 'abc' on an int key, so Glue cannot compare it. Neither one is a failed request:
+		// the caller fetches the table again without the expression
 		if (!expression.empty() && (error_type == Aws::Glue::GlueErrors::INVALID_INPUT ||
 		                            error_type == Aws::Glue::GlueErrors::INVALID_STATE)) {
-			throw InvalidInputException(
-			    GlueAPI::PartitionExpressionRejectedInfo(),
-			    StringUtil::Format("Glue GetPartitions '%s.%s' refused the expression '%s': %s (%s)", database_name,
-			                       table_name, expression, ToStdString(outcome.GetError().GetMessage()),
-			                       ToStdString(outcome.GetError().GetExceptionName())));
+			rejected_reason = StringUtil::Format("%s (%s)", ToStdString(outcome.GetError().GetMessage()),
+			                                     ToStdString(outcome.GetError().GetExceptionName()));
+			return Aws::String();
 		}
 		ThrowGlueError(outcome, StringUtil::Format("GetPartitions '%s.%s'%s", database_name, table_name,
 		                                           expression.empty() ? "" : " (" + expression + ")"));
@@ -373,8 +363,9 @@ public:
 			if (context.IsInterrupted()) {
 				throw InterruptException();
 			}
+			string rejected_reason;
 			try {
-				next_token = FetchPage(next_token);
+				next_token = FetchPage(next_token, rejected_reason);
 			} catch (GlueException &ex) {
 				lock_guard<mutex> guard(state.lock);
 				if (!segment.table.error.HasError()) {
@@ -382,6 +373,18 @@ public:
 					segment.table.throttled = ex.throttled;
 				}
 				throw;
+			}
+			if (!rejected_reason.empty()) {
+				// not a failed request: the table is fetched again without the expression. Only the reason is
+				// logged, by the first segment to be refused, so the table carries the plain fact
+				lock_guard<mutex> guard(state.lock);
+				if (!segment.table.expression_rejected) {
+					segment.table.expression_rejected = true;
+					DUCKDB_LOG_WARNING(context, "Glue refused the partition filter '%s' of '%s.%s': %s",
+					                   segment.table.expression, segment.table.database_name, segment.table.table_name,
+					                   rejected_reason);
+				}
+				return;
 			}
 		} while (!next_token.empty());
 		segment.complete = true;
@@ -391,7 +394,7 @@ public:
 	}
 
 private:
-	Aws::String FetchPage(const Aws::String &next_token) {
+	Aws::String FetchPage(const Aws::String &next_token, string &rejected_reason) {
 		if (!state.injected_error.empty()) {
 			throw GlueException(StringUtil::Format("Glue GetPartitions '%s.%s' failed: injected by "
 			                                       "glue_debug_fail_partition_loads (%s)",
@@ -401,7 +404,7 @@ private:
 		}
 		return FetchPartitionPage(state.client, state.catalog, segment.table.database_name, segment.table.table_name,
 		                          segment.table.expression, segment.number, state.total_segments, next_token,
-		                          segment.partitions);
+		                          rejected_reason, segment.partitions);
 	}
 
 private:
@@ -526,7 +529,7 @@ void GlueAPI::GetPartitionsOfTables(ClientContext &context, GlueCatalog &catalog
 
 vector<GluePartitionInfo> GlueAPI::GetPartitions(ClientContext &context, GlueCatalog &catalog,
                                                  const string &database_name, const string &table_name,
-                                                 const string &expression) {
+                                                 const string &expression, optional_ptr<bool> expression_rejected) {
 	vector<GluePartitionLoad> tables(1);
 	auto &table = tables[0];
 	table.database_name = database_name;
@@ -534,6 +537,15 @@ vector<GluePartitionInfo> GlueAPI::GetPartitions(ClientContext &context, GlueCat
 	table.expression = expression;
 	auto error = FetchPartitionsOfTables(context, catalog, tables, string());
 	if (!table.partitions) {
+		// before the errors: a refusal is not one of them, and another request of the table may have failed too
+		if (table.expression_rejected && expression_rejected) {
+			*expression_rejected = true;
+			return vector<GluePartitionInfo>();
+		}
+		if (table.expression_rejected) {
+			throw InvalidInputException("Glue GetPartitions '%s.%s' refused the expression '%s'", database_name,
+			                            table_name, expression);
+		}
 		if (table.error.HasError()) {
 			table.error.Throw();
 		}

@@ -24,17 +24,17 @@ public:
 	shared_ptr<const vector<GluePartitionInfo>> Get(ClientContext &context, const HiveScanInfo &scan);
 	//! The partitions of the table 'scan' reads that the GetPartitions 'expression' matches, fetched once per
 	//! expression in this query and kept apart from the table's full list. 'filtered' is false when the full list is
-	//! returned instead because a cache holds it already. Throws Glue's refusal of the expression
-	//! (GlueAPI::IsPartitionExpressionRejected) when it refused the same one earlier in this query
+	//! returned instead: because a cache holds it already, or because Glue refused the expression, which it is
+	//! refused for the rest of the query
 	shared_ptr<const vector<GluePartitionInfo>> GetFiltered(ClientContext &context, const HiveScanInfo &scan,
 	                                                        const string &expression, bool &filtered);
 	//! Prefetch the table of 'scan' when a scan first needs partitions. Held weakly: a scan the optimizer removes
 	//! before then is destroyed with its bind data, and its table is not prefetched
 	void RegisterScan(const shared_ptr<const HiveScanInfo> &scan);
 	void Clear();
-	//! glue_table_metadata_prefetch_strategy is 'eager': the first scan to need partitions loads them for the
-	//! statement's other tables as well. With 'none' each scan loads its own table, with its filters sent to Glue
-	static bool PrefetchEnabled(ClientContext &context);
+	//! glue_partition_filter_pushdown: each scan loads its own table's partitions, with its filters sent to Glue
+	//! (GetFiltered). Off, the first scan to need partitions loads them for the statement's other tables as well
+	static bool FilterPushdownEnabled(ClientContext &context);
 
 private:
 	using Loader = std::function<shared_ptr<const vector<GluePartitionInfo>>()>;

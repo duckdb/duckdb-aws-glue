@@ -1,5 +1,5 @@
-# name: test/sql/hive/hive_scan/scan_partitioned/test_partition_prefetch_strategy.test
-# description: glue_table_metadata_prefetch_strategy: 'eager' loads the partitions of every partitioned table a statement scans at once; 'none' leaves each scan to load its own table with its filters sent to Glue. Either way a scan reads the same partitions
+# name: test/sql/hive/hive_scan/scan_partitioned/test_partition_filter_pushdown.test
+# description: glue_partition_filter_pushdown leaves each scan to load its own table's partitions with its filters sent to Glue; off, the partitions of every partitioned table a statement scans load at once. Either way a scan reads the same partitions
 # group: [scan_partitioned]
 
 require httpfs
@@ -16,9 +16,9 @@ attach '{GLUE_CATALOG_ID}' as my_datalake (
 );
 
 statement error
-SET glue_table_metadata_prefetch_strategy = 'lazy';
+SET glue_partition_filter_pushdown = 'lazy';
 ----
-glue_table_metadata_prefetch_strategy is 'eager' or 'none', not 'lazy'
+<REGEX>:.*Could not convert string 'lazy' to BOOL.*
 
 statement ok
 DROP TABLE IF EXISTS my_datalake.default.pps_s;
@@ -58,7 +58,7 @@ SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partition
 1	2
 
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'none';
+SET glue_partition_filter_pushdown = true;
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -73,9 +73,9 @@ SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partition
 ----
 0	2
 
-# 'eager' named explicitly is the default, and RESET goes back to it
+# false named explicitly is the default, and RESET goes back to it
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'eager';
+SET glue_partition_filter_pushdown = false;
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -91,10 +91,10 @@ SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partition
 1	2
 
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'none';
+SET glue_partition_filter_pushdown = true;
 
 statement ok
-RESET glue_table_metadata_prefetch_strategy;
+RESET glue_partition_filter_pushdown;
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -109,9 +109,9 @@ SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partition
 ----
 1	2
 
-# the value is read without regard to case
+# the value is read as a boolean, so 0 and 1 work too
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'NONE';
+SET glue_partition_filter_pushdown = 1;
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -127,7 +127,7 @@ SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partition
 0	2
 
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'Eager';
+SET glue_partition_filter_pushdown = 0;
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -144,7 +144,7 @@ SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partition
 
 # one partitioned table: there is nothing to prefetch either way
 statement ok
-RESET glue_table_metadata_prefetch_strategy;
+RESET glue_partition_filter_pushdown;
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -160,12 +160,12 @@ SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partition
 0	1
 
 #---------------------------------------------------------------------------
-# plan shapes that scan one table more than once with different filters: the rows are the same under either strategy
+# plan shapes that scan one table more than once with different filters: the rows are the same either way
 #---------------------------------------------------------------------------
-foreach strategy eager none
+foreach pushdown false true
 
 statement ok
-SET glue_table_metadata_prefetch_strategy = '{strategy}';
+SET glue_partition_filter_pushdown = {pushdown};
 
 # an uncorrelated subquery: its average is over every partition, not only the outer scan's
 query II
@@ -223,7 +223,7 @@ endloop
 # return the files of the partitions Glue left out of the list
 #---------------------------------------------------------------------------
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'none';
+SET glue_partition_filter_pushdown = true;
 
 statement ok
 SET hive_partition_listing_threshold = 1;
@@ -247,7 +247,7 @@ partitions
 
 # with the complete list the threshold decides again, and one partition read reaches it
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'eager';
+SET glue_partition_filter_pushdown = false;
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -263,7 +263,7 @@ SELECT detail FROM duckdb_logs_parsed('GlueScan') WHERE event = 'plan';
 root
 
 statement ok
-SET glue_table_metadata_prefetch_strategy = 'none';
+SET glue_partition_filter_pushdown = true;
 
 statement ok
 RESET hive_partition_listing_threshold;
@@ -277,7 +277,7 @@ SELECT count(*) FROM my_datalake.default.pps_s WHERE dt IN ('d2');
 2
 
 statement ok
-RESET glue_table_metadata_prefetch_strategy;
+RESET glue_partition_filter_pushdown;
 
 statement ok
 DROP TABLE my_datalake.default.pps_s;

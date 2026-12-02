@@ -38,6 +38,9 @@ struct HiveScanInfo : public TableFunctionInfo {
 	HiveJSONOptions json_options;
 	//! The partition keys, in order
 	vector<string> partition_keys;
+	//! The Glue type of each partition key ('string', 'int', 'date', ...), whose values Glue compares by it.
+	//! Empty for a hive_scan, which is given no Glue types
+	vector<string> partition_key_glue_types;
 	//! When set, the name of the secret every listed file is opened with, instead of the one that matches its path
 	string file_secret;
 	//! Numbers the scans of a query (HiveQueryCache::NextScanId), so the GlueScan log can tell them apart

@@ -47,6 +47,9 @@ struct GluePartitionLoad {
 	ErrorData error;
 	//! Whether Glue refused that request for the request rate
 	bool throttled = false;
+	//! Whether Glue refused the expression itself, rather than the request failing. The partitions are then
+	//! fetched without it, since the filters are applied to the partition values anyway
+	bool expression_rejected = false;
 	//! Glue's partition filter syntax: with one, only the partitions it matches are fetched
 	string expression;
 };
@@ -149,16 +152,15 @@ public:
 	                              const vector<string> &new_values);
 	//! List the partitions of a Hive table (GetPartitions, all pages)
 	//! With an 'expression' (Glue's partition filter syntax), only the partitions it matches
+	//! 'expression_rejected', when given, is set when Glue refused 'expression' instead of the refusal failing the
+	//! call; no partitions come back with it set, and the reason is logged where Glue reported it
 	static vector<GluePartitionInfo> GetPartitions(ClientContext &context, GlueCatalog &catalog,
 	                                               const string &database_name, const string &table_name,
-	                                               const string &expression = string());
+	                                               const string &expression = string(),
+	                                               optional_ptr<bool> expression_rejected = nullptr);
 	//! GetPartitions of several tables, their requests run as tasks on DuckDB's threads. The first failed request
 	//! stops the requests not yet sent and is kept on its table; only an interrupt is thrown
 	static void GetPartitionsOfTables(ClientContext &context, GlueCatalog &catalog, vector<GluePartitionLoad> &tables);
-	//! Whether Glue refused the GetPartitions expression itself, rather than the request failing
-	static bool IsPartitionExpressionRejected(const ErrorData &error);
-	//! The extra info that marks an exception as a refused GetPartitions expression
-	static unordered_map<string, string> PartitionExpressionRejectedInfo();
 	//! Register partitions of a Hive table (BatchCreatePartition); their StorageDescriptor is the one of 'table',
 	//! as fetched, with each partition's location. Partitions that already exist are skipped and returned, wherever
 	//! they are registered; throws for the first partition Glue refuses, after retrying the errors that may pass.

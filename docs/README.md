@@ -574,30 +574,37 @@ region and endpoint; for `ATTACH ':'` the account Glue reports) for `glue_partit
 `prefetch`, its `detail` naming how many tables it fetched and why the others were not.
 `SET glue_partition_load_parallelism = 1` turns the prefetch off.
 
-`SET glue_table_metadata_prefetch_strategy = 'none'` turns the prefetch off (the default is `'eager'`) and instead
-sends the query's filters on the partition columns with the Glue `GetPartitions` request, so that Glue returns only
-the partitions they match.
+`SET glue_partition_filter_pushdown = true` (default false) sends the query's filters on the partition columns with
+the Glue `GetPartitions` request, so that Glue returns only the partitions they match. Each scan then loads its own
+table's partitions when it first needs them, which turns the prefetch above off: the prefetch runs before any filter
+is known, so a scan that sends filters has to be the one that fetches.
 
-Partition key types supported: `VARCHAR`, `DATE`, and `TINYINT`, `SMALLINT`, `INTEGER` and `BIGINT`, so a
-`year`/`month`/`day` key declared as an integer is included.
+Sent to Glue: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN` against a constant, on a partition key whose Glue
+type is `string` or `varchar(n)`, one of the integer types (`tinyint`, `smallint`, `int`, `integer`, `bigint`,
+`long`), or `date`. Any number of them combined with `AND` and `OR`. Integer keys are compared as numbers, so a
+`year`/`month`/`day` layout sorts and ranges as expected.
 
-Filters supported: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN` against a constant of the key's type, any
-number of them combined with `AND` and `OR`.
+Applied to the partition values Glue returns instead, rather than sent:
 
-Not sent to Glue, and applied to the partition values Glue returns instead:
+- a key of any other Glue type, including `char(n)` (Glue may compare its values padded out to `n`), `decimal`,
+  `timestamp`, `double` and `boolean`
+- filters Glue has no equivalent for: `IS NULL`, `IS NOT NULL`, `LIKE`, `IS DISTINCT FROM`, a function of the key
+- a `DATE` literal Glue does not read as DuckDB does: a BC date, a year past 9999, or one of the ten days the
+  Gregorian switch skipped (1582-10-05 to 1582-10-24), which Glue rolls forward
+- a range against a string literal that is not ASCII, where the two do not agree on the order
+- a key named like a word Glue's expression parser reserves (`order`, `key`, `end`, ...)
+- a filter whose branches cannot all be sent: a branch of an `OR` left out would lose partitions, so the whole
+  filter stays behind, while a term of an `AND` left out only widens what Glue returns and the rest is still sent
+- the longest filters, when together they would exceed the 2048 characters Glue accepts
 
-- partition keys of any other type: `TIMESTAMP`, `DOUBLE`, `BOOLEAN`, ...
-- a `DATE` against a literal Glue does not read as one, such as a BC date or a year of more than four digits
-- a partition key named like a word Glue's expression parser reserves (`order`, `key`, `end`, ...)
-- `IS NULL` and `IS NOT NULL`
-- a range against a string literal that is not ASCII
-- filters Glue has no equivalent for, such as `LIKE` or a function of the key
-- every filter, when together they would exceed the 2048 characters Glue accepts
-
-Nothing is lost by a filter staying behind, and an expression Glue refuses falls back to fetching every partition.
+Nothing is lost by a filter staying behind: it is applied to the partition values, and an expression Glue refuses
+falls back to fetching every partition.
 
 Two scans of a table with different filters make two `GetPartitions` calls; with the same filter they share one. A
-partition list the metadata cache holds already is used as it is, without a filtered request. `EXPLAIN` counts only
+partition list the metadata cache holds already is used as it is, without a filtered request. A filtered list is
+kept for the statement only and never enters the metadata cache, so the pushdown gives up the fixed partition list a
+transaction otherwise sees (`glue_metadata_cache_scope`): each statement asks Glue again, and another session's
+write to the table can become visible between the statements of one transaction. `EXPLAIN` counts only
 the partitions Glue returned, and a scan with a filtered list lists each partition it reads instead of listing the
 table location once.
 

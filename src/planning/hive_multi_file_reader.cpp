@@ -98,24 +98,13 @@ shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::FetchPartitions(Client
 	if (partition_expression.empty()) {
 		return partition_cache.Get(context, *this);
 	}
-	try {
-		bool filtered;
-		auto result = partition_cache.GetFiltered(context, *this, partition_expression, filtered);
-		if (!filtered) {
-			partition_expression.clear();
-		}
-		return result;
-	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		if (!GlueAPI::IsPartitionExpressionRejected(error)) {
-			throw;
-		}
-		// the filters are applied to the partition values anyway, so fetch them all; other errors fail the scan
-		DUCKDB_LOG_WARNING(context, "Glue could not filter the partitions of '%s' with '%s', listing all: %s",
-		                   Describe(), partition_expression, error.RawMessage());
+	// GetFiltered fetches every partition itself when Glue refuses the expression, or when a cache holds them all
+	bool filtered;
+	auto result = partition_cache.GetFiltered(context, *this, partition_expression, filtered);
+	if (!filtered) {
 		partition_expression.clear();
-		return partition_cache.Get(context, *this);
 	}
+	return result;
 }
 
 shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientContext &context) const {
@@ -1027,6 +1016,8 @@ static void HiveScanSerialize(Serializer &serializer, const optional_ptr<const F
 	// where the table's partition list holds the partitions written above
 	serializer.WritePropertyWithDefault<vector<idx_t>>(118, "partition_indexes",
 	                                                   info.table ? *indexes : vector<idx_t>());
+	serializer.WritePropertyWithDefault<string>(119, "partition_expression",
+	                                            info.table ? info.PartitionExpression() : string());
 }
 
 //! The Glue table a deserialized scan was bound to, while the catalog holds it as the scan read it: the same location
@@ -1126,6 +1117,7 @@ static unique_ptr<FunctionData> HiveScanDeserialize(Deserializer &deserializer, 
 	auto table_name = deserializer.ReadPropertyWithDefault<string>(116, "table");
 	info->file_secret = deserializer.ReadPropertyWithDefault<string>(117, "file_secret");
 	auto partition_indexes = deserializer.ReadPropertyWithDefault<vector<idx_t>>(118, "partition_indexes");
+	info->SetPartitionExpression(deserializer.ReadPropertyWithDefault<string>(119, "partition_expression"));
 	if (partitions.size() != locations.size()) {
 		throw SerializationException("Hive scan of \"%s\": %d partitions but %d partition locations", info->table_name,
 		                             partitions.size(), locations.size());
@@ -1582,7 +1574,7 @@ unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientConte
 	unordered_set<idx_t> pruning_filters;
 	unordered_set<idx_t> decided_filters;
 	unordered_set<idx_t> glue_filters;
-	if (!info.PartitionsLoaded() && !HivePartitionCache::PrefetchEnabled(context)) {
+	if (!info.PartitionsLoaded() && HivePartitionCache::FilterPushdownEnabled(context)) {
 		info.SetPartitionExpression(
 		    GluePartitionExpression(info, pushdown_info.table_index, projections, filters, glue_filters));
 	}
