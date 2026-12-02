@@ -72,7 +72,8 @@ private:
 	//! Records the statistics of the files written to each of the 'registered' partitions, which were created unless
 	//! 'already_existing' (GlueAPI::AddPartitionStatistics). A failure is logged, and removes them from those
 	//! partitions.
-	void AddPartitionStatistics(ClientContext &context, const GlueHiveInsertGlobalState &state,
+	void AddPartitionStatistics(ClientContext &context, const vector<string> &written_files,
+	                            const vector<GlueBasicStatistics> &file_statistics,
 	                            const vector<GluePartitionInput> &registered,
 	                            const vector<GluePartitionInput> &already_existing) const;
 	//! An INSERT's created partitions may lie in a directory a dropped partition left its files in: lists each

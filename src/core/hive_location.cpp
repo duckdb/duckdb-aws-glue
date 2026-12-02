@@ -63,7 +63,7 @@ vector<OpenFileInfo> HiveLocation::ListDataFiles(FileSystem &fs, const string &l
 	return DataFiles(ListLocation(fs, directory)->GetAllFiles(), directory);
 }
 
-bool HiveLocation::HasOtherFiles(const vector<OpenFileInfo> &data_files, const vector<string> &except) {
+bool HiveLocation::HasFilesNotWritten(const vector<OpenFileInfo> &data_files, const vector<string> &except) {
 	unordered_set<string> skipped;
 	for (auto &path : except) {
 		skipped.insert(ComparableLocation(path));
@@ -80,7 +80,7 @@ bool HiveLocation::HasDataFiles(FileSystem &fs, const string &location, const ve
 	if (LocationHasGlob(location)) {
 		return true;
 	}
-	return HasOtherFiles(ListDataFiles(fs, location), except);
+	return HasFilesNotWritten(ListDataFiles(fs, location), except);
 }
 
 Path HivePartitionDirectory(const vector<string> &keys, const vector<string> &values) {
