@@ -125,6 +125,26 @@ static unique_ptr<Expression> EpochField(ClientContext &context, unique_ptr<Expr
 	return make_uniq<BoundCaseExpression>(std::move(infinite), std::move(raise), std::move(number));
 }
 
+//! A FLOAT or DOUBLE as text; NaN and the infinities as NaN, Infinity and -Infinity, which Hive reads (not nan, inf)
+static unique_ptr<Expression> NonFiniteFloatField(ClientContext &context, unique_ptr<Expression> value) {
+	auto type = value->GetReturnType();
+	auto text = [](const char *literal) {
+		return make_uniq<BoundConstantExpression>(Value(literal));
+	};
+	auto call = [&](const char *function) {
+		vector<unique_ptr<Expression>> children;
+		children.push_back(value->Copy());
+		return BindFunction(context, function, std::move(children));
+	};
+	auto zero = make_uniq<BoundConstantExpression>(Value::INTEGER(0).DefaultCastAs(type));
+	auto positive =
+	    BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, value->Copy(), std::move(zero));
+	auto infinity = make_uniq<BoundCaseExpression>(std::move(positive), text("Infinity"), text("-Infinity"));
+	auto finite_text = BoundCastExpression::AddCastToType(context, value->Copy(), LogicalType::VARCHAR);
+	auto not_nan = make_uniq<BoundCaseExpression>(call("isinf"), std::move(infinity), std::move(finite_text));
+	return make_uniq<BoundCaseExpression>(call("isnan"), text("NaN"), std::move(not_nan));
+}
+
 //! A value's text with 'escape' put before each escape character and, unless empty, each 'delimiter': LazySimpleSerDe
 //! reads both back as written, and OpenCSVSerde, which drops an unpaired escape character, reads a doubled one as one
 static unique_ptr<Expression> EscapedTextField(ClientContext &context, unique_ptr<Expression> text,
@@ -488,6 +508,9 @@ void GlueHiveInsert::PlanWrite(ClientContext &context, PhysicalPlanGenerator &pl
 					        "Writing to Hive table '%s.%s' failed: a value of column '%s' is infinite, which the "
 					        "table's OpenCSVSerde files can not hold in a field",
 					        table_info.schema_name, table_info.name, names[i].GetIdentifierName()));
+				}
+				if (types[i].id() == LogicalTypeId::DOUBLE || types[i].id() == LogicalTypeId::FLOAT) {
+					column = NonFiniteFloatField(context, std::move(column));
 				}
 				// only unquoted fields can not tell the NULL string from NULL
 				column =

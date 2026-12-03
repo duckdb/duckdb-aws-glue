@@ -82,9 +82,10 @@ Text tables are read the way their SerDe reads them:
 - Writes produce files that read back unchanged: LazySimpleSerDe values are unquoted and refused if they hold the
   delimiter or a line break, or equal the NULL string; OpenCSVSerde values are all quoted and refused if they hold a
   line break; timestamps and dates are written as milliseconds (truncated) and days since the epoch (an infinite value
-  is refused), and a `\` is doubled in a table without `escapeChar`, which reads with the `\` escape. NULL is written
-  as an empty field, which reads back as an empty string in a string column, false in a boolean column and NULL
-  elsewhere only with `use.null.for.invalid.data`; otherwise reading it fails.
+  is refused), and a `\` is doubled in a table without `escapeChar`, which reads with the `\` escape. NaN and the
+  infinities in FLOAT and DOUBLE columns are written as `NaN`, `Infinity` and `-Infinity`, the spelling Hive reads.
+  NULL is written as an empty field, which reads back as an empty string in a string column, false in a boolean column
+  and NULL elsewhere only with `use.null.for.invalid.data`; otherwise reading it fails.
 - Not supported, for reads and writes: footer lines (`skip.footer.line.count`), header lines in JsonSerDe tables, nested
   columns, multi-byte quote or escape characters, and for LazySimpleSerDe `serialization.escape.crlf`, an `escape.delim`
   that is the delimiter or longer than one byte, a non-UTF-8 `serialization.encoding`,
