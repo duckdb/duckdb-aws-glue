@@ -668,29 +668,17 @@ unique_ptr<FunctionData> GlueReplaceColumnsBind(ClientContext &context, TableFun
 			                      result->target.TableName(), table.DescribeBucketing(), column);
 		}
 	};
-	if (!result->for_partition) {
-		for (auto &column : table.bucket_columns) {
-			require_kept(column);
-		}
-		for (auto &column : table.sort_columns) {
-			require_kept(column.name);
-		}
+	// a partition is written with the table's bucketing, so its columns keep these too
+	for (auto &column : table.bucket_columns) {
+		require_kept(column);
+	}
+	for (auto &column : table.sort_columns) {
+		require_kept(column.name);
 	}
 	names = {"columns"};
 	return_types = {LogicalType::LIST(LogicalType::STRUCT(
 	    {{"name", LogicalType::VARCHAR}, {"type", LogicalType::VARCHAR}, {"comment", LogicalType::VARCHAR}}))};
 	return std::move(result);
-}
-
-static Value ColumnsValue(const LogicalType &type, const vector<GlueColumn> &columns) {
-	vector<Value> result;
-	for (auto &column : columns) {
-		result.push_back(
-		    Value::STRUCT({{"name", Value(column.name)},
-		                   {"type", Value(column.type)},
-		                   {"comment", column.comment.empty() ? Value(LogicalType::VARCHAR) : Value(column.comment)}}));
-	}
-	return Value::LIST(ListType::GetChildType(type), std::move(result));
 }
 
 void GlueReplaceColumnsScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
@@ -709,7 +697,7 @@ void GlueReplaceColumnsScan(ClientContext &context, TableFunctionInput &data, Da
 		                             bind_data.columns);
 		GluePartitionDetails partition;
 		GlueAPI::GetPartition(context, catalog, table.schema_name, table.name, bind_data.partition, partition);
-		output.data[0].Append(ColumnsValue(output.data[0].GetType(), partition.columns));
+		output.data[0].Append(GlueColumnsToValue(partition.columns));
 		output.CheckCardinality(1);
 		return;
 	}
@@ -720,7 +708,7 @@ void GlueReplaceColumnsScan(ClientContext &context, TableFunctionInput &data, Da
 		                       bind_data.target.TableName());
 	}
 	auto &updated = schema->Cast<GlueSchemaEntry>().RefreshTable(context, table.name);
-	output.data[0].Append(ColumnsValue(output.data[0].GetType(), updated.table_info.columns));
+	output.data[0].Append(GlueColumnsToValue(updated.table_info.columns));
 	output.CheckCardinality(1);
 }
 

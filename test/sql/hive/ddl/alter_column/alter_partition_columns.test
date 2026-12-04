@@ -152,6 +152,40 @@ SELECT [c.name || ' ' || c.type FOR c IN columns] FROM glue_get_partition_respon
 ----
 [id int, s string, extra string]
 
+# a partition keeps the table's bucketing and sort columns, as the table does
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.apcol_bucketed;
+
+statement ok
+SET glue_create_bucketed_tables = true;
+
+statement ok
+CREATE TABLE my_datalake.default.apcol_bucketed (id INTEGER, v INTEGER, dt VARCHAR) PARTITIONED BY (dt)
+WITH (format = 'parquet', BucketColumns = ['id'], NumberOfBuckets = 2, SortColumns = [{'Column': 'v', 'SortOrder': 1}]);
+
+statement ok
+CALL glue_add_partition('my_datalake.default.apcol_bucketed', {dt: 'p1'});
+
+statement error
+CALL glue_replace_columns('my_datalake.default.apcol_bucketed', {v: 'BIGINT'}, partition := {dt: 'p1'});
+----
+the columns must keep 'id'
+
+statement error
+CALL glue_replace_columns('my_datalake.default.apcol_bucketed', {id: 'INTEGER'}, partition := {dt: 'p1'});
+----
+the columns must keep 'v'
+
+statement ok
+CALL glue_replace_columns('my_datalake.default.apcol_bucketed', {id: 'INTEGER', v: 'BIGINT'}, partition := {dt: 'p1'});
+
+# add := keeps the existing columns, so it passes the same check
+statement ok
+CALL glue_replace_columns('my_datalake.default.apcol_bucketed', {extra: 'VARCHAR'}, partition := {dt: 'p1'}, add := true);
+
+statement ok
+DROP TABLE my_datalake.default.apcol_bucketed;
+
 statement ok
 DROP TABLE my_datalake.default.apcol_orders;
 
