@@ -1,6 +1,7 @@
 #include "planning/hive_multi_file_reader.hpp"
 #include "planning/hive_partition_pruning.hpp"
 #include "core/hive_location.hpp"
+#include "planning/glue_partition_expression.hpp"
 #include "planning/hive_query_cache.hpp"
 #include "planning/stats/hive_stats.hpp"
 #include "core/glue_log_types.hpp"
@@ -62,6 +63,7 @@
 #include "catalog/glue_table.hpp"
 #include "core/glue_types.hpp"
 #include "functions/hive_reader_call.hpp"
+#include "api/glue_api.hpp"
 
 namespace duckdb {
 
@@ -91,6 +93,20 @@ idx_t HiveScanInfo::GetPartitionKeyIndex(const string &name) const {
 	return DConstants::INVALID_INDEX;
 }
 
+shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::FetchPartitions(ClientContext &context) const {
+	auto &partition_cache = HiveQueryCache::Get(context)->Partitions();
+	if (partition_expression.empty()) {
+		return partition_cache.Get(context, *this);
+	}
+	// GetFiltered fetches every partition itself when Glue refuses the expression, or when a cache holds them all
+	bool filtered;
+	auto result = partition_cache.GetFiltered(context, *this, partition_expression, filtered);
+	if (!filtered) {
+		partition_expression.clear();
+	}
+	return result;
+}
+
 shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientContext &context) const {
 	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
 	if (!partitions) {
@@ -99,13 +115,30 @@ shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientConte
 			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
 		} else {
 			GlueScanEvent event(Describe(), scan_id, "partitions");
-			partitions = HiveQueryCache::Get(context)->Partitions().Get(context, *this);
+			partitions = FetchPartitions(context);
 			event.partitions = partitions->size();
 			event.Finish();
 			DUCKDB_LOG(context, GlueScanLogType, event);
 		}
 	}
 	return partitions;
+}
+
+void HiveScanInfo::SetPartitionExpression(string expression) const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	if (!partitions) {
+		partition_expression = std::move(expression);
+	}
+}
+
+string HiveScanInfo::PartitionExpression() const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	return partition_expression;
+}
+
+bool HiveScanInfo::PartitionsFiltered() const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	return partitions && !partition_expression.empty();
 }
 
 bool HiveScanInfo::PartitionsLoaded() const {
@@ -457,7 +490,11 @@ void HiveMultiFileList::PlanListings() const {
 	auto partition_requests = below_root.size();
 	bool list_root;
 	auto threshold = ListingThreshold(client_context);
-	if (threshold.IsValid()) {
+	if (scan_info->PartitionsFiltered()) {
+		// Glue returned only the partitions read, so listing the table location would return the files of the ones it
+		// left out. Ahead of hive_partition_listing_threshold, which counts partitions and cannot know this
+		list_root = false;
+	} else if (threshold.IsValid()) {
 		list_root = below_root.size() >= threshold.GetIndex();
 	} else {
 		list_root = root_pages < partition_rounds ||
@@ -979,6 +1016,8 @@ static void HiveScanSerialize(Serializer &serializer, const optional_ptr<const F
 	// where the table's partition list holds the partitions written above
 	serializer.WritePropertyWithDefault<vector<idx_t>>(118, "partition_indexes",
 	                                                   info.table ? *indexes : vector<idx_t>());
+	serializer.WritePropertyWithDefault<string>(119, "partition_expression",
+	                                            info.table ? info.PartitionExpression() : string());
 }
 
 //! The Glue table a deserialized scan was bound to, while the catalog holds it as the scan read it: the same location
@@ -1078,6 +1117,7 @@ static unique_ptr<FunctionData> HiveScanDeserialize(Deserializer &deserializer, 
 	auto table_name = deserializer.ReadPropertyWithDefault<string>(116, "table");
 	info->file_secret = deserializer.ReadPropertyWithDefault<string>(117, "file_secret");
 	auto partition_indexes = deserializer.ReadPropertyWithDefault<vector<idx_t>>(118, "partition_indexes");
+	info->SetPartitionExpression(deserializer.ReadPropertyWithDefault<string>(119, "partition_expression"));
 	if (partitions.size() != locations.size()) {
 		throw SerializationException("Hive scan of \"%s\": %d partitions but %d partition locations", info->table_name,
 		                             partitions.size(), locations.size());
@@ -1530,11 +1570,20 @@ unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientConte
 	// before its directory is listed. Such a filter is then true of every row read and is removed, as DuckDB's own
 	// hive partitioning does: kept, the optimizer would cost it a second time (a range filter keeps a fifth of the
 	// rows the pruning already narrowed down).
-	// first use of the partitions: loaded here, with the filters known
-	auto candidates = hive_list.PartitionIndexes();
-	auto partitions = info.Partitions(context);
+	// first use of the partitions, loaded here with the filters known; the ones Glue can evaluate go with the request
 	unordered_set<idx_t> pruning_filters;
 	unordered_set<idx_t> decided_filters;
+	unordered_set<idx_t> glue_filters;
+	if (!info.PartitionsLoaded() && HivePartitionCache::FilterPushdownEnabled(context)) {
+		info.SetPartitionExpression(
+		    GluePartitionExpression(info, pushdown_info.table_index, projections, filters, glue_filters));
+	}
+	auto candidates = hive_list.PartitionIndexes();
+	auto partitions = info.Partitions(context);
+	if (info.PartitionsFiltered()) {
+		// the partitions Glue left out are not in the list, so the pruner cannot report the filters that pruned them
+		pruning_filters = std::move(glue_filters);
+	}
 	HivePartitionPruner pruner(context, info, *partitions, pushdown_info.table_index, projections);
 	auto partitions_to_read = pruner.PartitionsToRead(*candidates, filters, pruning_filters, decided_filters);
 	AddPruningFiltersToExtraInfo(pushdown_info.extra_info, filters, pruning_filters);
