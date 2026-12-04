@@ -91,5 +91,60 @@ FROM list_requests();
 ----
 3
 
+# a statement that writes the table it reads does not read back what it writes, though the listing goes on while it
+# writes: each row goes to the partition at the other end of the table, so its file is written before the listing
+# reaches that partition's page
+statement ok
+SET threads = 1;
+
+statement ok
+SET hive_partition_listing_threshold = 1;
+
+statement ok
+SET partitioned_write_flush_threshold = 1;
+
+statement ok
+SET partitioned_write_max_open_files = 1;
+
+query I
+INSERT INTO my_datalake.{GLUE_TEST_DB}.root_listing_stops_early
+SELECT id + 2200, 'd' || lpad((1099 - substr(dt, 2)::INTEGER)::VARCHAR, 4, '0')
+FROM my_datalake.{GLUE_TEST_DB}.root_listing_stops_early;
+----
+2200
+
+query III
+SELECT count(*), count(DISTINCT id), count(DISTINCT dt) FROM my_datalake.{GLUE_TEST_DB}.root_listing_stops_early;
+----
+4400	4400	1100
+
+statement ok
+RESET partitioned_write_max_open_files;
+
+statement ok
+RESET partitioned_write_flush_threshold;
+
+statement ok
+RESET hive_partition_listing_threshold;
+
+statement ok
+SET threads = 16;
+
+# a partition registered at another one's location is refused once the listing reaches that location's page: a scan
+# that stops before it reads the table
+statement ok
+CALL glue_add_partition('my_datalake.{GLUE_TEST_DB}.root_listing_stops_early', {dt: 'shared'},
+    location := '{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/root_listing_stops_early/dt=d1099');
+
+query I
+SELECT count(*) FROM (SELECT 1 FROM my_datalake.{GLUE_TEST_DB}.root_listing_stops_early LIMIT 1);
+----
+1
+
+statement error
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.root_listing_stops_early;
+----
+<REGEX>:.*Partitions \[d1099\] and \[shared\] of Hive table .* are registered at the same location.*
+
 statement ok
 DROP TABLE my_datalake.{GLUE_TEST_DB}.root_listing_stops_early;

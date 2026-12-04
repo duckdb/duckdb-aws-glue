@@ -81,6 +81,11 @@ optional_ptr<GlueHiveWrite> GlueTransaction::FindHiveWrite(const string &write_i
 	return nullptr;
 }
 
+string GlueTransaction::RunningHiveWriteId() {
+	annotated_lock_guard<annotated_mutex> guard(hive_write_lock);
+	return hive_write ? hive_write->write_id : string();
+}
+
 void GlueTransaction::CompleteHiveWrite(const string &write_id) {
 	annotated_lock_guard<annotated_mutex> guard(hive_write_lock);
 	if (hive_write && hive_write->write_id == write_id) {

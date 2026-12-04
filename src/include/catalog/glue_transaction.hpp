@@ -198,6 +198,8 @@ public:
 	void AddHiveWrite(GlueHiveWrite write);
 	//! The write, or null when it was not added or has completed; the pointer stays valid until then
 	optional_ptr<GlueHiveWrite> FindHiveWrite(const string &write_id);
+	//! The id of the Hive write the running statement has started and not completed, or empty when there is none
+	string RunningHiveWriteId();
 	//! The write's files are written and its partitions registered, nothing to undo
 	void CompleteHiveWrite(const string &write_id);
 

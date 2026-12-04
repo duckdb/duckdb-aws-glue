@@ -4,6 +4,7 @@
 #include "planning/hive_query_cache.hpp"
 #include "planning/stats/hive_stats.hpp"
 #include "core/glue_log_types.hpp"
+#include "catalog/glue_transaction.hpp"
 
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -351,6 +352,17 @@ HiveMultiFileList::HiveMultiFileList(ClientContext &context, shared_ptr<HiveScan
     : LazyMultiFileList(&context.GetContext()), client_context(context), scan_info(std::move(scan_info_p)) {
 }
 
+HiveMultiFileList::~HiveMultiFileList() {
+	if (!job_started) {
+		return;
+	}
+	try {
+		LogListing();
+	} catch (std::exception &) {
+		// the event is only a log entry, and a destructor must not throw
+	}
+}
+
 void HiveMultiFileList::SetPathFilters(vector<shared_ptr<ExpressionFilter>> filters) {
 	path_filters = std::move(filters);
 }
@@ -611,6 +623,10 @@ void HiveMultiFileList::ListPartitions(const vector<idx_t> &partition_indexes) c
 }
 
 void HiveMultiFileList::AddFile(OpenFileInfo file, optional_idx partition_index) const {
+	if (!own_write_prefix.empty() &&
+	    StringUtil::StartsWith(file.path.substr(file.path.find_last_of('/') + 1), own_write_prefix)) {
+		return;
+	}
 	// Deduplicated per list: the scan info is shared with the copies of this list (the late materialization
 	// optimizer copies the bind data) and with the list before partition pruning, which all list the same files
 	if (!listed_files.insert(file.path).second) {
@@ -706,6 +722,19 @@ bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const
 	return !listing_done;
 }
 
+//! '<write id>_', the start of the names of the files the running statement writes through the scan's catalog, or empty
+static string RunningWritePrefix(ClientContext &context, const HiveScanInfo &scan_info) {
+	if (scan_info.catalog_name.empty()) {
+		return string();
+	}
+	auto catalog = Catalog::GetCatalogEntry(context, Identifier(scan_info.catalog_name));
+	if (!catalog || catalog->GetCatalogType() != "glue") {
+		return string();
+	}
+	auto write_id = GlueTransaction::Get(context, *catalog).RunningHiveWriteId();
+	return write_id.empty() ? string() : write_id + "_";
+}
+
 bool HiveMultiFileList::ExpandNextPath() const {
 	// called with the list's lock held; runs one listing per call
 	PlanListings();
@@ -714,41 +743,49 @@ bool HiveMultiFileList::ExpandNextPath() const {
 	}
 	// a listing that fails is not done: the next expansion tries it again
 	auto &job = listing_jobs[next_job];
-	bool partitioned = !scan_info->partition_keys.empty();
 	if (!job_started) {
-		if (partitioned) {
+		if (!scan_info->partition_keys.empty()) {
 			auto partitions = scan_info->Partitions(client_context);
 			for (auto partition_index : job.partitions) {
 				scan_info->VerifyConsistentPartitionSerDe((*partitions)[partition_index]);
 			}
 		}
 		job_started = true;
-		job_timer.Start();
+		job_seconds = 0;
 		job_files_before = expanded_files.size();
 	}
-	string mode;
+	own_write_prefix = RunningWritePrefix(client_context, *scan_info);
+	Profiler timer;
+	timer.Start();
+	bool done = true;
 	if (job.root) {
 		// the root is listed a page at a time: the job is done once its listing is
-		if (ListRootUntilFile(job.partitions)) {
-			return true;
-		}
-		mode = partitioned ? "root" : "table";
+		done = !ListRootUntilFile(job.partitions);
 	} else {
 		ListPartitions(job.partitions);
-		mode = "partition";
 	}
+	timer.End();
+	job_seconds += timer.Elapsed();
+	if (!done) {
+		return true;
+	}
+	LogListing();
 	next_job++;
 	job_started = false;
-	job_timer.End();
+	return true;
+}
+
+void HiveMultiFileList::LogListing() const {
+	auto &job = listing_jobs[next_job];
+	bool partitioned = !scan_info->partition_keys.empty();
 	GlueScanEvent event(scan_info->Describe(), scan_info->scan_id, "listing");
 	if (partitioned) {
 		event.partitions_read = job.partitions.size();
 	}
 	event.files = expanded_files.size() - job_files_before;
-	event.duration_ms = job_timer.Elapsed() * 1000;
-	event.detail = mode;
+	event.duration_ms = job_seconds * 1000;
+	event.detail = job.root ? (partitioned ? "root" : "table") : "partition";
 	DUCKDB_LOG(client_context, GlueScanLogType, event);
-	return true;
 }
 
 FileExpandResult HiveMultiFileList::GetExpandResult() const {
