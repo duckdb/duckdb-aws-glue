@@ -120,6 +120,8 @@ public:
 	HiveMultiFileList(ClientContext &context, shared_ptr<HiveScanInfo> scan_info, vector<idx_t> partition_indexes);
 	//! Every partition of the table, resolved when PartitionIndexes() is first asked
 	HiveMultiFileList(ClientContext &context, shared_ptr<HiveScanInfo> scan_info);
+	//! Logs the listing a scan that stopped early (LIMIT) left unfinished
+	~HiveMultiFileList() override;
 
 	//! The partitions to read, as indexes into HiveScanInfo::Partitions()
 	shared_ptr<const vector<idx_t>> PartitionIndexes() const;
@@ -159,7 +161,12 @@ private:
 	};
 	//! Decide the listings from the partitions to read (once, under the lock)
 	void PlanListings() const;
-	void ListRoot(const vector<idx_t> &partitions) const;
+	//! Logs the 'listing' event of 'listing_jobs[next_job]' with the files it added so far
+	void LogListing() const;
+	//! Continues the recursive listing of the table root: fetches pages only until it adds a data file (of one of
+	//! 'partitions' when the table is partitioned), then takes the rest of the pages already fetched. Returns false
+	//! once the listing is done, so a scan that stops early (LIMIT) stops the listing too
+	bool ListRootUntilFile(const vector<idx_t> &partitions) const;
 	//! Lists the directories of 'partition_indexes' in parallel
 	void ListPartitions(const vector<idx_t> &partition_indexes) const;
 	//! The files of the partitions the fetched pages of the root listing hold completely, fetching more only until
@@ -195,6 +202,18 @@ private:
 	mutable vector<ListingJob> listing_jobs;
 	//! The next entry of 'listing_jobs' to run
 	mutable idx_t next_job = 0;
+	//! Whether 'listing_jobs[next_job]' has started, the time spent listing it (not reading files between its pages)
+	//! and how many files the list had when it started
+	mutable bool job_started = false;
+	mutable double job_seconds = 0;
+	mutable idx_t job_files_before = 0;
+	//! '<write id>_' while the statement writes the table it reads (INSERT INTO t SELECT ... FROM t): the files it
+	//! writes, which a listing continued after the write started can see, are not read
+	mutable string own_write_prefix;
+	//! Where the root listing of the running job has got to in the query's listing of the root
+	mutable MultiFileListScanData root_scan;
+	//! The partitions the running root listing reads
+	mutable unordered_set<idx_t> root_reading;
 	//! The paths already in 'expanded_files'
 	mutable unordered_set<string> listed_files;
 	//! ComparableLocation of a registered partition location to its index in HiveScanInfo::Partitions(): the first

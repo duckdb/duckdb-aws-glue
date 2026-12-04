@@ -28,10 +28,16 @@ statement ok
 DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.glog_avro;
 
 statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.glog_pages;
+
+statement ok
 CREATE TABLE my_datalake.{GLUE_TEST_DB}.glog_parts (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
 INSERT INTO my_datalake.{GLUE_TEST_DB}.glog_parts VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.glog_pages (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
 CREATE TABLE my_datalake.{GLUE_TEST_DB}.glog_flat AS SELECT range AS id FROM range(5);
@@ -141,6 +147,25 @@ WHERE event IN ('plan', 'listing') ORDER BY event;
 listing	NULL	2	NULL	2	root
 plan	3	2	1	NULL	root
 
+# a scan that stops before the location's listing ends logs the listing when the scan ends, with the files found until
+# then: the 1001 keys below the location are two ListObjectsV2 pages, and a LIMIT 1 scan lists the first
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.glog_pages SELECT i, 'd' || lpad(i::VARCHAR, 4, '0') FROM range(1001) t(i);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM (SELECT 1 FROM glog_cold.{GLUE_TEST_DB}.glog_pages LIMIT 1);
+----
+1
+
+query IIII
+SELECT count(*), min(files), min(detail), bool_and(duration_ms >= 0) FROM duckdb_logs_parsed('GlueScan')
+WHERE event = 'listing';
+----
+1	1000	root	true
+
 statement ok
 RESET hive_partition_listing_threshold;
 
@@ -219,3 +244,6 @@ DROP TABLE my_datalake.{GLUE_TEST_DB}.glog_flat;
 
 statement ok
 DROP TABLE my_datalake.{GLUE_TEST_DB}.glog_avro;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.glog_pages;
