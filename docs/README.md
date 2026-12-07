@@ -657,7 +657,7 @@ The `GlueScan` log type (`INFO`) records what each scan of a Hive table does, on
 - `listing`: one listing (`detail`: `table`, `root` or `partition`) of `partitions_read` partitions found `files`
   data files in `duration_ms`. A table location is listed a page at a time while the scan reads files, and
   `duration_ms` counts only the listing; a scan that stops before the listing ends (`LIMIT`) logs it when the scan
-  ends, with the files found until then;
+  ends, with the files and time up to then and `detail` `root (stopped early)` or `table (stopped early)`;
 - `sample`: the cardinality sample listed `files` files and measured one in `duration_ms` (`files` is NULL when
   nothing was listed: avro tables are not sampled). The scan reuses that listing, so a `listing` of the same
   directory then takes next to no time. Every scan of the table in the query shares the one sample.

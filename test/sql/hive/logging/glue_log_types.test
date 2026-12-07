@@ -164,7 +164,7 @@ query IIII
 SELECT count(*), min(files), min(detail), bool_and(duration_ms >= 0) FROM duckdb_logs_parsed('GlueScan')
 WHERE event = 'listing';
 ----
-1	1000	root	true
+1	1000	root (stopped early)	true
 
 statement ok
 RESET hive_partition_listing_threshold;

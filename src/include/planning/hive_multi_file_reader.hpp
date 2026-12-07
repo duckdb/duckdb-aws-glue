@@ -161,8 +161,9 @@ private:
 	};
 	//! Decide the listings from the partitions to read (once, under the lock)
 	void PlanListings() const;
-	//! Logs the 'listing' event of 'listing_jobs[next_job]' with the files it added so far
-	void LogListing() const;
+	//! Logs the 'listing' event of 'listing_jobs[next_job]' with the files it added so far; 'stopped_early' when the
+	//! scan ended before the listing did
+	void LogListing(bool stopped_early) const;
 	//! Continues the recursive listing of the table root: fetches pages only until it adds a data file (of one of
 	//! 'partitions' when the table is partitioned), then takes the rest of the pages already fetched. Returns false
 	//! once the listing is done, so a scan that stops early (LIMIT) stops the listing too
@@ -202,18 +203,23 @@ private:
 	mutable vector<ListingJob> listing_jobs;
 	//! The next entry of 'listing_jobs' to run
 	mutable idx_t next_job = 0;
-	//! Whether 'listing_jobs[next_job]' has started, the time spent listing it (not reading files between its pages)
-	//! and how many files the list had when it started
-	mutable bool job_started = false;
-	mutable double job_seconds = 0;
-	mutable idx_t job_files_before = 0;
+	//! 'listing_jobs[next_job]' once it has started and until it is done
+	struct RunningJob {
+		//! Defined out of line: 'optional<RunningJob>' below needs the constructor before this class is complete
+		RunningJob();
+		//! Where a root listing has got to in the query's listing of the root
+		MultiFileListScanData root_scan;
+		//! The partitions a root listing reads
+		unordered_set<idx_t> reading;
+		//! The time spent listing (not reading files between the pages of a root listing)
+		double seconds = 0;
+		//! How many files the list had when the job started
+		idx_t files_before = 0;
+	};
+	mutable optional<RunningJob> running;
 	//! '<write id>_' while the statement writes the table it reads (INSERT INTO t SELECT ... FROM t): the files it
 	//! writes, which a listing continued after the write started can see, are not read
 	mutable string own_write_prefix;
-	//! Where the root listing of the running job has got to in the query's listing of the root
-	mutable MultiFileListScanData root_scan;
-	//! The partitions the running root listing reads
-	mutable unordered_set<idx_t> root_reading;
 	//! The paths already in 'expanded_files'
 	mutable unordered_set<string> listed_files;
 	//! ComparableLocation of a registered partition location to its index in HiveScanInfo::Partitions(): the first
