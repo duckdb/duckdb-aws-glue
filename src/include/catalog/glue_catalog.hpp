@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/enums/access_mode.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional.hpp"
@@ -126,6 +127,8 @@ public:
 	mutex client_lock;
 	string client_cache_key;
 	std::shared_ptr<Aws::Glue::GlueClient> glue_client;
+	//! GetTables was refused for lack of permission: no more statement prefetches (GlueTablePrefetch)
+	atomic<bool> table_prefetch_forbidden {false};
 
 private:
 	//! Throw unless Glue's current definition of 'table' (returned in 'table_info') is a Hive table DuckDB writes

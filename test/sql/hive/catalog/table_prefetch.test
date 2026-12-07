@@ -1,0 +1,274 @@
+# name: test/sql/hive/catalog/table_prefetch.test
+# description: Before binding, the Glue tables a statement names are fetched with one GetTables per database
+# group: [catalog]
+
+require httpfs
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+require-env GLUE_TEST_DB
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}'
+);
+
+statement ok
+DROP SCHEMA IF EXISTS my_datalake.tpe_b CASCADE;
+
+statement ok
+CREATE SCHEMA my_datalake.tpe_b;
+
+statement ok
+CREATE TABLE my_datalake.tpe_b.tpe_t4 AS SELECT 1 AS id;
+
+foreach table tpe_t1 tpe_t2 tpe_t3 "tpe-x"
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.{table};
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.{table} AS SELECT 1 AS id;
+
+endloop
+
+statement ok
+CREATE TEMP MACRO glue_calls(api) AS (
+    SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-target'] = 'AWSGlue.' || api
+);
+
+statement ok
+SET redact_http_logs = false;
+
+statement ok
+CALL enable_logging('HTTP', storage := 'memory');
+
+# two databases: one GetTables each
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.tpe_t1 JOIN my_datalake.tpe_b.tpe_t4 USING (id);
+----
+1
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+2	0
+
+# the tables of IN, EXISTS and scalar subqueries are fetched with the others
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT count(*) FROM my_datalake.tpe_b.tpe_t4) FROM my_datalake.{GLUE_TEST_DB}.tpe_t1
+WHERE id IN (SELECT id FROM my_datalake.{GLUE_TEST_DB}.tpe_t2)
+    AND EXISTS (SELECT 1 FROM my_datalake.{GLUE_TEST_DB}.tpe_t3);
+----
+1
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+2	0
+
+# INSERT ... SELECT and CREATE TABLE AS
+statement ok
+CREATE TEMP TABLE tpe_sink (id INTEGER);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+INSERT INTO tpe_sink SELECT id FROM my_datalake.{GLUE_TEST_DB}.tpe_t1 JOIN my_datalake.{GLUE_TEST_DB}.tpe_t2 USING (id);
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+1	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CREATE TEMP TABLE tpe_ctas AS
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.tpe_t1 JOIN my_datalake.{GLUE_TEST_DB}.tpe_t2 USING (id);
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+1	0
+
+# a CTE named like a table of the search path's Glue database is not fetched
+statement ok
+USE my_datalake.tpe_b;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+WITH tpe_t4 AS (SELECT 1 AS id) SELECT count(*) FROM tpe_t4 JOIN my_datalake.{GLUE_TEST_DB}.tpe_t1 USING (id);
+----
+1
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+1	0
+
+# 'my_datalake.tpe_t4' names the catalog, not a database my_datalake: left to binding
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT id FROM my_datalake.tpe_t4;
+----
+1
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+0	1
+
+# a temp table named like a Glue table binds first: nothing is sent to Glue
+statement ok
+CREATE TEMP TABLE tpe_t4 AS SELECT 7 AS id;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT id FROM tpe_t4;
+----
+7
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+0	0
+
+statement ok
+DROP TABLE temp.tpe_t4;
+
+statement ok
+USE memory;
+
+# a name with a character other than [a-z0-9_] is looked up by binding
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT id FROM my_datalake.{GLUE_TEST_DB}."tpe-x";
+----
+1
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+0	1
+
+# 25 names of 81 characters joined with '|' are 2,049 bytes, one more than an Expression may hold: two GetTables
+statement ok
+USE my_datalake.{GLUE_TEST_DB};
+
+loop i 10 35
+
+statement ok
+DROP TABLE IF EXISTS tpe_chunk_{i}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
+
+statement ok
+CREATE TABLE tpe_chunk_{i}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (id INTEGER);
+
+endloop
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM (
+    SELECT id FROM tpe_chunk_10_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_11_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_12_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_13_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_14_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_15_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_16_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_17_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_18_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_19_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_20_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_21_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_22_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_23_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_24_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_25_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_26_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_27_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_28_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_29_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_30_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_31_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_32_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_33_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    UNION ALL SELECT id FROM tpe_chunk_34_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+);
+----
+0
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+2	0
+
+loop i 10 35
+
+statement ok
+DROP TABLE tpe_chunk_{i}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
+
+endloop
+
+statement ok
+USE memory;
+
+# a table Glue does not have is not returned: binding looks it up as without the prefetch and reports it
+statement ok
+CALL truncate_duckdb_logs();
+
+statement error
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.tpe_t1 JOIN my_datalake.{GLUE_TEST_DB}.tpe_missing USING (id);
+----
+<REGEX>:.*Table with name tpe_missing does not exist.*
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+2	2
+
+# a database Glue does not have: the prefetch finds nothing, binding reports it
+statement ok
+CALL truncate_duckdb_logs();
+
+statement error
+SELECT * FROM my_datalake.tpe_missing_db.tpe_t1;
+----
+<REGEX>:.*tpe_missing_db.*does not exist.*
+
+query I
+SELECT glue_calls('GetTables');
+----
+1
+
+foreach table tpe_t1 tpe_t2 tpe_t3 "tpe-x"
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.{table};
+
+endloop
+
+statement ok
+DROP SCHEMA my_datalake.tpe_b CASCADE;

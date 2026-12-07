@@ -8,6 +8,8 @@
 namespace duckdb {
 class ClientContext;
 class GlueCatalog;
+class SQLStatement;
+struct PlannerExtensionInput;
 
 //! The catalog scan of a transaction, for GlueTablePrefetch
 class GlueTablePrefetchState {
@@ -33,6 +35,8 @@ public:
 
 	void RememberScannedSchemas(ClientContext &context, vector<string> names);
 	void PrefetchTables(ClientContext &context, const string &schema_name);
+	//! Before binding, fetches a statement's Glue tables with one GetTables per database
+	static void PreBind(PlannerExtensionInput &input, SQLStatement &statement);
 
 private:
 	GlueCatalog &catalog;

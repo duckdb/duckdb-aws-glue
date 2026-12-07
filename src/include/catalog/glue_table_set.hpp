@@ -41,6 +41,8 @@ public:
 	unique_ptr<CatalogEntry> CreateEntry(const GlueTableInfo &table);
 	//! The definition a table or view entry was built from
 	static const GlueTableInfo &GetTableInfo(const CatalogEntry &entry);
+	//! Whether glue_batch_table_lookup is on
+	static bool BatchTableLookups(ClientContext &context);
 
 private:
 	//! Lists the database from Glue unless the transaction's cache has this set listed, and merges the listing into
@@ -49,7 +51,6 @@ private:
 	//! One first-page GetTables warming the metadata cache, instead of a GetTable per table. Only warms the
 	//! cache: entries stay per referenced table and Scan still enumerates, so neither outlives the page's truth.
 	void BulkLoadTableInfo(ClientContext &context, GlueTransactionCache &cache);
-	static bool BatchTableLookups(ClientContext &context);
 	static void SetTableTypeTag(GlueTable &entry);
 	//! Move an entry out of the set; the transaction manager keeps it alive while a running statement may use it.
 	//! Called with entry_lock held.

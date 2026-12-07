@@ -264,7 +264,7 @@ SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.bare_flat;
 2
 
 query I
-SELECT glue_calls('GetTable');
+SELECT glue_calls('GetTable') + glue_calls('GetTables');
 ----
 1
 
@@ -292,7 +292,7 @@ SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.bare_orders;
 2
 
 query I
-SELECT glue_calls('GetTable');
+SELECT glue_calls('GetTable') + glue_calls('GetTables');
 ----
 1
 
@@ -318,7 +318,7 @@ SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.bare_orders;
 2
 
 query I
-SELECT glue_calls('GetTable');
+SELECT glue_calls('GetTable') + glue_calls('GetTables');
 ----
 1
 

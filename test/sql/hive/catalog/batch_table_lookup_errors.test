@@ -10,6 +10,8 @@ require-env GLUE_CATALOG_ID
 
 require-env GLUE_FAULT_ENDPOINT
 
+require-env GLUE_TEST_DB
+
 statement ok
 attach '{GLUE_CATALOG_ID}' as my_datalake (
     TYPE glue,
@@ -31,6 +33,16 @@ statement ok
 CREATE TABLE my_datalake.{schema}.t{i} AS SELECT {i} AS id;
 
 endloop
+
+endloop
+
+foreach table btle_t fault_denied_btle
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.{table};
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.{table} AS SELECT 1 AS id;
 
 endloop
 
@@ -67,7 +79,7 @@ SELECT count(*) FROM (
 query II con2
 SELECT glue_calls('GetTables'), glue_calls('GetTable');
 ----
-1	3
+2	3
 
 statement ok con2
 CALL truncate_duckdb_logs();
@@ -84,6 +96,20 @@ query II con2
 SELECT glue_calls('GetTables'), glue_calls('GetTable');
 ----
 0	2
+
+# the refused GetTables before binding stops it for the attach, in the other databases too
+statement ok con2
+CALL truncate_duckdb_logs();
+
+query I con2
+SELECT id FROM denied_dl.{GLUE_TEST_DB}.btle_t;
+----
+1
+
+query II con2
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+0	1
 
 statement ok con2
 DETACH denied_dl;
@@ -116,7 +142,7 @@ SELECT count(*) FROM (
 query II con3
 SELECT glue_calls('GetTables'), glue_calls('GetTable');
 ----
-2	3
+3	3
 
 statement ok con3
 CALL truncate_duckdb_logs();
@@ -132,7 +158,22 @@ SELECT count(*) FROM (
 query II con3
 SELECT glue_calls('GetTables'), glue_calls('GetTable');
 ----
-2	2
+3	2
+
+# a table GetTables leaves out, as Lake Formation does for a table the caller may not describe: binding's GetTable
+# reports it as without the GetTables before binding
+statement ok con3
+CALL truncate_duckdb_logs();
+
+statement error con3
+SELECT * FROM invalid_dl.{GLUE_TEST_DB}.btle_t JOIN invalid_dl.{GLUE_TEST_DB}.fault_denied_btle USING (id);
+----
+<REGEX>:.*GetTable '.*fault_denied_btle' failed.*AccessDeniedException.*
+
+query II con3
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+1	1
 
 statement ok con3
 DETACH invalid_dl;
@@ -193,3 +234,10 @@ endloop
 
 statement ok
 DROP SCHEMA my_datalake.fault_access_denied_btl;
+
+foreach table btle_t fault_denied_btle
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.{table};
+
+endloop

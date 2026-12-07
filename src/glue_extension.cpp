@@ -20,10 +20,12 @@
 #include "api/glue_request_metrics.hpp"
 #include "core/glue_log_types.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 #include <aws/core/Aws.h>
 #include <mutex>
 #include "catalog/glue_catalog.hpp"
+#include "catalog/glue_table_prefetch.hpp"
 #include "catalog/glue_transaction_manager.hpp"
 
 namespace duckdb {
@@ -133,9 +135,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::VARCHAR, Value("transaction"));
 
 	config.AddExtensionOption("glue_batch_table_lookup",
-	                          "After the first table of a database is looked up one at a time, fetch one GetTables "
-	                          "page of the database into the metadata cache instead of a GetTable per table; larger "
-	                          "databases keep per-table lookups for the remainder. Default true.",
+	                          "Fetch the tables a statement names with one GetTables per database before binding, "
+	                          "and later misses of a database from one GetTables page, instead of a GetTable per "
+	                          "table. Default true.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
 	config.AddExtensionOption(
@@ -231,6 +233,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	OptimizerExtension::Register(config, HiveLimitBoundScans());
 	// ATTACH '<catalog id>' (TYPE GLUE)
 	StorageExtension::Register(config, "glue", make_shared_ptr<GlueStorageExtension>());
+	PlannerExtension table_prefetch;
+	table_prefetch.pre_bind_function = GlueTablePrefetch::PreBind;
+	PlannerExtension::Register(config, std::move(table_prefetch));
 
 	loader.RegisterFunction(GetGlueGetTableResponseFunction());
 	loader.RegisterFunction(GetGlueGetDatabaseResponseFunction());

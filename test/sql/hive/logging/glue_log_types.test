@@ -85,7 +85,7 @@ SELECT operation, status, bool_and(duration_ms >= 0 AND query_id IS NOT NULL) FR
 GROUP BY ALL ORDER BY operation;
 ----
 AWSGlue.GetPartitions	OK_200	true
-AWSGlue.GetTable	OK_200	true
+AWSGlue.GetTables	OK_200	true
 
 # a small unpartitioned parquet table is counted from the footers its scan reads while planning: neither scan samples it
 statement ok

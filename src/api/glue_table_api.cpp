@@ -26,7 +26,7 @@ namespace duckdb {
 
 static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientContext &context, GlueCatalog &catalog,
                                          const string &database_name, bool single_page, optional_ptr<bool> has_more,
-                                         bool throw_if_denied) {
+                                         bool throw_if_denied, const string &expression = string()) {
 	vector<GlueTableInfo> result;
 	if (has_more) {
 		*has_more = false;
@@ -36,6 +36,9 @@ static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientCo
 		Aws::Glue::Model::GetTablesRequest request;
 		SetCatalogId(request, catalog);
 		request.SetDatabaseName(database_name);
+		if (!expression.empty()) {
+			request.SetExpression(expression);
+		}
 		if (!next_token.empty()) {
 			request.SetNextToken(next_token);
 		}
@@ -69,10 +72,11 @@ static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientCo
 }
 
 vector<GlueTableInfo> GlueAPI::GetTables(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-                                         bool single_page, optional_ptr<bool> has_more, bool throw_if_denied) {
+                                         bool single_page, optional_ptr<bool> has_more, bool throw_if_denied,
+                                         const string &expression) {
 	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
-	return FetchTables(*client, context, catalog, database_name, single_page, has_more, throw_if_denied);
+	return FetchTables(*client, context, catalog, database_name, single_page, has_more, throw_if_denied, expression);
 }
 
 class FetchDatabaseTablesTask : public BaseExecutorTask {

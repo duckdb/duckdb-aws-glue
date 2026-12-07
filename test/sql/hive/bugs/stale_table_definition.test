@@ -245,7 +245,7 @@ SELECT count(*) FROM glob('{DEFAULT_S3_LOCATION}/{TEST_DIR}/stale_entry_kind-rec
 statement ok
 DROP TABLE mutator_glue.stale_definition.stale_entry_kind;
 
-# A cached entry looked up in another case is refreshed under the name Glue knows, with one GetTable for the query.
+# A cached entry looked up in another case is refreshed under the name Glue knows, with one table lookup for the query.
 statement ok
 CREATE TABLE mutator_glue.stale_definition.stale_case
 (id INTEGER) WITH (location = '{DEFAULT_S3_LOCATION}/{TEST_DIR}/stale_case');
@@ -272,11 +272,11 @@ SELECT id FROM cached_glue.STALE_DEFINITION.STALE_CASE;
 ----
 1
 
-query II
-SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
-WHERE request.headers['x-amz-target'] = 'AWSGlue.GetTable' GROUP BY 1;
+query I
+SELECT count(*) FROM duckdb_logs_parsed('HTTP')
+WHERE request.headers['x-amz-target'] IN ('AWSGlue.GetTable', 'AWSGlue.GetTables');
 ----
-AWSGlue.GetTable	1
+1
 
 statement ok
 CALL disable_logging();
