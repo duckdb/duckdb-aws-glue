@@ -385,7 +385,7 @@ unique_ptr<NodeStatistics> HiveScanCardinality(ClientContext &context, const Fun
 	auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
 	auto &hive_list = bind_data.file_list->Cast<HiveMultiFileList>();
 	auto &info = hive_list.ScanInfo();
-	// nothing above a limit-bound scan uses the estimate, which would load every partition
+	// no join order or build side depends on a limit-bound scan's estimate, which would load every partition
 	if (info.limit_bound && !info.partition_keys.empty() && !info.PartitionsLoaded()) {
 		return nullptr;
 	}

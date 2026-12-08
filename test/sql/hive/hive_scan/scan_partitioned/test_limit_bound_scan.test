@@ -66,7 +66,7 @@ FROM lb_requests();
 ----
 0	0	0
 
-# An OFFSET makes DuckDB's late materialization join the scan to a copy of it: planned as any other scan
+# The scan reads the rows an OFFSET skips too: planned as any other scan
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -96,6 +96,52 @@ query III
 FROM lb_requests();
 ----
 1	1	0
+
+# glue_limit_bound_max_rows bounds the LIMIT
+
+statement error
+SET glue_limit_bound_max_rows = -1;
+----
+<REGEX>:.*out of range for the destination type UINT64.*
+
+statement ok
+SET glue_limit_bound_max_rows = 5;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 5;
+
+query III
+FROM lb_requests();
+----
+0	0	0
+
+statement ok
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 6;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+SET glue_limit_bound_max_rows = 0;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+RESET glue_limit_bound_max_rows;
 
 # Any other plan loads the partitions and estimates the scan as before
 
@@ -231,9 +277,9 @@ FROM lb_requests();
 ----
 1	1	1
 
-# DuckDB's late materialization (a LIMIT above 50, or an OFFSET) joins the scan to a copy of it by file index and row
-# number: the scan is planned and read as any other. Here GetPartitions returns the partitions in reverse key order,
-# and they hold 1 or 200 rows
+# DuckDB's late materialization (a LIMIT above late_materialization_max_rows, 50, or an OFFSET) joins the scan to a
+# copy of it by file index and row number, after join ordering. Here GetPartitions returns the partitions in reverse key
+# order, and they hold 1 or 200 rows
 
 statement ok
 DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.lb_reversed;
@@ -287,3 +333,55 @@ query I
 EXECUTE lb_reversed_preview;
 ----
 1000 values hashing to 2ed57cb9c408b954ec52c7a2da59153d
+
+# A late-materialized LIMIT within glue_limit_bound_max_rows is limit-bound: planning it asks Glue and S3 for nothing,
+# and it reads the same rows
+
+statement ok
+SET glue_limit_bound_max_rows = 1000;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 100;
+
+query III
+FROM lb_requests();
+----
+0	0	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT id // 1000 = dt[2:]::INTEGER FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 100;
+----
+100 values hashing to 2bd4fea509b32167eb41d148e293355c
+
+query III
+FROM lb_requests();
+----
+1	1	0
+
+query I
+SELECT id - id FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 1000;
+----
+1000 values hashing to 2ed57cb9c408b954ec52c7a2da59153d
+
+query I
+EXECUTE lb_reversed_preview;
+----
+1000 values hashing to 2ed57cb9c408b954ec52c7a2da59153d
+
+query I
+SELECT id - id FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 5 OFFSET 2;
+----
+0
+0
+0
+0
+0
+
+statement ok
+RESET glue_limit_bound_max_rows;

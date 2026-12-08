@@ -571,8 +571,11 @@ A scan that only a constant `LIMIT` and projections read (`SELECT * FROM t LIMIT
 only project, or under `EXPLAIN`; not through a CTE) is planned without an estimate, so planning a partitioned table
 asks Glue for no partitions and S3 for nothing: the scan fetches its partitions when it lists its first files. A
 filter, join, aggregate, `ORDER BY`, `DISTINCT`, window, sample, set operation, a percentage `LIMIT` or a `LIMIT` that
-is not a constant makes it a scan like any other. So does a `LIMIT` above `late_materialization_max_rows` (50) or
-with an `OFFSET`, which DuckDB's late materialization rewrites into a join of the scan with a copy of it.
+is not a constant makes it a scan like any other. So does a `LIMIT` above `glue_limit_bound_max_rows` (default 50; 0
+turns this off), and a `LIMIT` with an `OFFSET`, whose skipped rows the scan reads too. DuckDB's late materialization
+rewrites a `LIMIT` above `late_materialization_max_rows` (50) into a join of the scan with a copy of it, after the join
+order and build sides are chosen: when `glue_limit_bound_max_rows` is raised above it, the rows and the join plan stay
+the same, and only `EXPLAIN` shows a low row estimate for the copy.
 
 When a request fails, the requests of that catalog not sent yet are not sent (other catalogs still prefetch), and the
 tables not fetched are fetched by their scans as before, which raise the error if it happens again. When Glue throttled

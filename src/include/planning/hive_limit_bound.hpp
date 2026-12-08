@@ -8,6 +8,9 @@ namespace duckdb {
 //! (HiveScanInfo::limit_bound), so it is planned without an estimate
 class HiveLimitBoundScans : public OptimizerExtension {
 public:
+	static constexpr const char *SETTING = "glue_limit_bound_max_rows";
+	static constexpr idx_t DEFAULT_MAX_ROWS = 50;
+
 	HiveLimitBoundScans();
 
 	static void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
