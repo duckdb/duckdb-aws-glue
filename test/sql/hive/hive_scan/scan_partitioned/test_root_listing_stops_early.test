@@ -1,0 +1,149 @@
+# name: test/sql/hive/hive_scan/scan_partitioned/test_root_listing_stops_early.test
+# description: The table root is listed a page at a time as the scan asks for files: a scan that stops early (LIMIT) lists only the pages it needs, and a full scan still lists them all
+# group: [scan_partitioned]
+
+require httpfs
+
+require parquet
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}'
+);
+
+# partitions listed one by one are listed as many at a time as there are threads, which decides that the root is
+# listed: the same on every machine
+statement ok
+SET threads = 16;
+
+# the listed prefix is in the URL's query string, which HTTP logs redact by default
+statement ok
+SET redact_http_logs = false;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.root_listing_stops_early;
+
+statement ok
+CREATE TABLE my_datalake.default.root_listing_stops_early (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+# 1100 partitions of two files each: 2200 keys below the root, three ListObjectsV2 pages
+statement ok
+INSERT INTO my_datalake.default.root_listing_stops_early
+SELECT i, 'd' || lpad(i::VARCHAR, 4, '0') FROM range(1100) t(i);
+
+statement ok
+INSERT INTO my_datalake.default.root_listing_stops_early
+SELECT i + 1100, 'd' || lpad(i::VARCHAR, 4, '0') FROM range(1100) t(i);
+
+# a new database, so no listing the inserts left in the connection is reused
+restart
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}'
+);
+
+statement ok
+SET threads = 16;
+
+statement ok
+SET redact_http_logs = false;
+
+statement ok
+CALL enable_logging('HTTP', storage := 'memory');
+
+statement ok
+CREATE MACRO list_requests() AS TABLE
+    SELECT count(*) AS requests FROM duckdb_logs_parsed('HTTP') WHERE request.url LIKE '%list-type=2%';
+
+query I
+SELECT count(*) FROM (SELECT 1 FROM my_datalake.default.root_listing_stops_early LIMIT 1);
+----
+1
+
+# the first page holds files to read, so the scan stops before the other two are listed
+query I
+FROM list_requests();
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# a full scan lists every page and reads every file once
+query II
+SELECT count(*), count(DISTINCT dt) FROM my_datalake.default.root_listing_stops_early;
+----
+2200	1100
+
+query I
+FROM list_requests();
+----
+3
+
+# a statement that writes the table it reads does not read back what it writes, though the listing goes on while it
+# writes: each row goes to the partition at the other end of the table, so its file is written before the listing
+# reaches that partition's page
+statement ok
+SET threads = 1;
+
+statement ok
+SET hive_partition_listing_threshold = 1;
+
+statement ok
+SET partitioned_write_flush_threshold = 1;
+
+statement ok
+SET partitioned_write_max_open_files = 1;
+
+query I
+INSERT INTO my_datalake.default.root_listing_stops_early
+SELECT id + 2200, 'd' || lpad((1099 - substr(dt, 2)::INTEGER)::VARCHAR, 4, '0')
+FROM my_datalake.default.root_listing_stops_early;
+----
+2200
+
+query III
+SELECT count(*), count(DISTINCT id), count(DISTINCT dt) FROM my_datalake.default.root_listing_stops_early;
+----
+4400	4400	1100
+
+statement ok
+RESET partitioned_write_max_open_files;
+
+statement ok
+RESET partitioned_write_flush_threshold;
+
+statement ok
+RESET hive_partition_listing_threshold;
+
+statement ok
+SET threads = 16;
+
+# a partition registered at another one's location is refused once the listing reaches that location's page: a scan
+# that stops before it reads the table
+statement ok
+CALL glue_add_partition('my_datalake.default.root_listing_stops_early', {dt: 'shared'},
+    location := '{DEFAULT_S3_LOCATION}/{TEST_DIR}/default/root_listing_stops_early/dt=d1099');
+
+query I
+SELECT count(*) FROM (SELECT 1 FROM my_datalake.default.root_listing_stops_early LIMIT 1);
+----
+1
+
+statement error
+SELECT count(*) FROM my_datalake.default.root_listing_stops_early;
+----
+<REGEX>:.*Partitions \[d1099\] and \[shared\] of Hive table .* are registered at the same location.*
+
+statement ok
+DROP TABLE my_datalake.default.root_listing_stops_early;

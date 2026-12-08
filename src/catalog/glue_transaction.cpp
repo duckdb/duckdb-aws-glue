@@ -80,6 +80,15 @@ optional_ptr<GlueHiveWrite> GlueTransaction::FindHiveWrite(const string &write_i
 	return nullptr;
 }
 
+string GlueTransaction::RunningHiveWriteId(const string &database_name, const string &table_name) {
+	annotated_lock_guard<annotated_mutex> guard(hive_write_lock);
+	if (!hive_write || !StringUtil::CIEquals(hive_write->database_name, database_name) ||
+	    !StringUtil::CIEquals(hive_write->table_name, table_name)) {
+		return string();
+	}
+	return hive_write->write_id;
+}
+
 void GlueTransaction::CompleteHiveWrite(const string &write_id) {
 	annotated_lock_guard<annotated_mutex> guard(hive_write_lock);
 	if (hive_write && hive_write->write_id == write_id) {
