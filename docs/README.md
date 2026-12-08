@@ -95,9 +95,10 @@ Text tables are read the way their SerDe reads them:
 - Writes produce files that read back unchanged: LazySimpleSerDe values are unquoted and refused if they hold the
   delimiter or a line break, or equal the NULL string; OpenCSVSerde values are all quoted and refused if they hold a
   line break; timestamps and dates are written as milliseconds (truncated) and days since the epoch (an infinite value
-  is refused), and a `\` is doubled in a table without `escapeChar`, which reads with the `\` escape. NULL is written
-  as an empty field, which reads back as an empty string in a string column, false in a boolean column and NULL
-  elsewhere only with `use.null.for.invalid.data`; otherwise reading it fails.
+  is refused), and a `\` is doubled in a table without `escapeChar`, which reads with the `\` escape. NaN and the
+  infinities in FLOAT and DOUBLE columns are written as `NaN`, `Infinity` and `-Infinity`, the spelling Hive reads.
+  NULL is written as an empty field, which reads back as an empty string in a string column, false in a boolean column
+  and NULL elsewhere only with `use.null.for.invalid.data`; otherwise reading it fails.
 - Not supported, for reads and writes: footer lines (`skip.footer.line.count`), header lines in JsonSerDe tables, nested
   columns, multi-byte quote or escape characters, and for LazySimpleSerDe `serialization.escape.crlf`, an `escape.delim`
   that is the delimiter or longer than one byte, a non-UTF-8 `serialization.encoding`,
@@ -350,6 +351,10 @@ created, replaced or dropped, or a database it created or dropped, shows up in t
 is one `GetTables` per listed database per statement: an unfiltered `duckdb_tables()`, `duckdb_columns()` or
 `SHOW ALL TABLES` lists every database of the catalog on every statement. `SET glue_metadata_cache_scope = 'connection'`
 keeps the listing for the connection, as before.
+
+`SHOW ALL TABLES`, `duckdb_tables()` and `duckdb_columns()` list the tables of the databases they visit
+`glue_list_tables_parallelism` at a time (8 by default, at most 32; 0 and 1 list them one after another), from the
+second database on. A database whose listing fails is listed again when the scan reaches it, so the error appears there.
 
 ## Views
 
