@@ -1,0 +1,24 @@
+# Checks on every PR that the sqllogictests can run as shards of the cloud Glue run, so a test that uses the shared
+# database 'default', lists the whole account or creates a database the sharding cannot read is found when it is
+# written and not when someone runs the cloud tests (CloudGlueTests.yml runs the same check first).
+
+name: Cloud test shard check
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shard-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tests can run as shards
+        run: python3 scripts/shard_tests.py --check
