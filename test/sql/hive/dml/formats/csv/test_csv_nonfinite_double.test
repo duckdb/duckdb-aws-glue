@@ -1,0 +1,205 @@
+# name: test/sql/hive/dml/formats/csv/test_csv_nonfinite_double.test
+# description: NaN and the infinities are written to Hive csv tables as NaN, Infinity and -Infinity
+# group: [csv]
+
+require httpfs
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+require-env GLUE_TEST_DB
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}',
+    DEFAULT_SCHEMA '{GLUE_TEST_DB}'
+);
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite_ctas;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv_ctas;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite_finite;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite_pipe;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite_nullstr;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.csv_nonfinite_part;
+
+#---------------------------------------------------------------------------
+# LazySimpleSerDe
+#---------------------------------------------------------------------------
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite (id INTEGER, d DOUBLE, f FLOAT) WITH (format = 'csv');
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.csv_nonfinite VALUES
+    (1, 1.5, 2.5),
+    (2, 'NaN', 'NaN'),
+    (3, 'Infinity', 'Infinity'),
+    (4, '-Infinity', '-Infinity'),
+    (5, NULL, NULL);
+
+query I
+SELECT replace(trim(content, chr(10)), chr(10), ' / ') FROM read_text('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/csv_nonfinite/*.csv');
+----
+1,1.5,2.5 / 2,NaN,NaN / 3,Infinity,Infinity / 4,-Infinity,-Infinity / 5,\N,\N
+
+query III
+SELECT id, d, f FROM my_datalake.{GLUE_TEST_DB}.csv_nonfinite ORDER BY id;
+----
+1	1.5	2.5
+2	nan	nan
+3	inf	inf
+4	-inf	-inf
+5	NULL	NULL
+
+#---------------------------------------------------------------------------
+# OpenCSVSerde
+#---------------------------------------------------------------------------
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv (id INTEGER, d DOUBLE) WITH (format = 'csv', quote = '"');
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv VALUES (1, 'NaN'), (2, 'Infinity'), (3, '-Infinity');
+
+query I
+SELECT replace(trim(content, chr(10)), chr(10), ' / ') FROM read_text('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/csv_nonfinite_opencsv/*.csv');
+----
+"1","NaN" / "2","Infinity" / "3","-Infinity"
+
+query II
+SELECT id, d FROM my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv ORDER BY id;
+----
+1	nan
+2	inf
+3	-inf
+
+#---------------------------------------------------------------------------
+# CREATE TABLE AS
+#---------------------------------------------------------------------------
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_ctas WITH (format = 'csv') AS
+SELECT 1 AS id, 'NaN'::DOUBLE AS d;
+
+query I
+SELECT replace(trim(content, chr(10)), chr(10), ' / ') FROM read_text('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/csv_nonfinite_ctas/*.csv');
+----
+1,NaN
+
+query II
+SELECT id, d FROM my_datalake.{GLUE_TEST_DB}.csv_nonfinite_ctas;
+----
+1	nan
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv_ctas WITH (format = 'csv', quote = '"') AS
+SELECT 1 AS id, '-Infinity'::FLOAT AS f;
+
+query I
+SELECT replace(trim(content, chr(10)), chr(10), ' / ') FROM read_text('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/csv_nonfinite_opencsv_ctas/*.csv');
+----
+"1","-Infinity"
+
+query II
+SELECT id, f FROM my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv_ctas;
+----
+1	-inf
+
+#---------------------------------------------------------------------------
+# finite values and other columns are written as before; another delimiter; a partitioned table
+#---------------------------------------------------------------------------
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_finite (id INTEGER, d DOUBLE, f FLOAT, s VARCHAR, n DECIMAL(10, 2))
+WITH (format = 'csv');
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.csv_nonfinite_finite VALUES
+    (1, 0.1, 0.5, 'nan', 1.25),
+    (2, 0.0, -2.5, 'inf', -3.50),
+    (3, 1e300, 1e30, '-inf', 0.00);
+
+query I
+SELECT replace(trim(content, chr(10)), chr(10), ' / ') FROM read_text('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/csv_nonfinite_finite/*.csv');
+----
+1,0.1,0.5,nan,1.25 / 2,0.0,-2.5,inf,-3.50 / 3,1e+300,1e+30,-inf,0.00
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_pipe (id INTEGER, d DOUBLE) WITH (format = 'csv', delimiter = '|');
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.csv_nonfinite_pipe VALUES (1, 'NaN'), (2, '-Infinity');
+
+query I
+SELECT replace(trim(content, chr(10)), chr(10), ' / ') FROM read_text('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/csv_nonfinite_pipe/*.csv');
+----
+1|NaN / 2|-Infinity
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_part (id INTEGER, d DOUBLE, year INTEGER) PARTITIONED BY (year)
+WITH (format = 'csv');
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.csv_nonfinite_part VALUES (1, 'NaN', 2020), (2, 'Infinity', 2020), (3, 1.5, 2021);
+
+query I
+SELECT replace(trim(content, chr(10)), chr(10), ' / ') FROM read_text('{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/csv_nonfinite_part/year=2020/*.csv');
+----
+1,NaN / 2,Infinity
+
+query II
+SELECT year, count(*) FROM my_datalake.{GLUE_TEST_DB}.csv_nonfinite_part WHERE isnan(d) OR isinf(d) GROUP BY year;
+----
+2020	2
+
+#---------------------------------------------------------------------------
+# a table whose NULL string is NaN can not hold a NaN: it would read back as NULL
+#---------------------------------------------------------------------------
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_nullstr (id INTEGER, d DOUBLE)
+WITH (format = 'csv', 'serialization.null.format' = 'NaN');
+
+statement error
+INSERT INTO my_datalake.{GLUE_TEST_DB}.csv_nonfinite_nullstr VALUES (1, 'NaN');
+----
+NULL string
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_ctas;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_opencsv_ctas;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_finite;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_pipe;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_nullstr;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.csv_nonfinite_part;
