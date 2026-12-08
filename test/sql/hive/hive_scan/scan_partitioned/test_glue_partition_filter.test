@@ -766,6 +766,50 @@ statement ok
 DROP TABLE my_datalake.default.gpf_orders;
 
 #---------------------------------------------------------------------------
+# a filter on "$path" is applied to the files of the partitions Glue returned,
+# and the scan still renders as a reader call over those files alone
+#---------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.gpf_path;
+
+statement ok
+CREATE TABLE my_datalake.default.gpf_path (id INTEGER, dt VARCHAR, n INTEGER) PARTITIONED BY (dt, n);
+
+statement ok
+INSERT INTO my_datalake.default.gpf_path VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 1), (4, 'b', 2);
+
+# the filter on dt goes to Glue, the one on "$path" is kept for the listed files
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%';
+----
+physical_plan	<REGEX>:.*File Filters: dt = 'a'.*
+
+query II
+EXPLAIN SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%';
+----
+physical_plan	<REGEX>:.*Scanning Files: 2/2.*
+
+query I
+SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%' ORDER BY id;
+----
+1
+
+# EXPLAIN (SQL) renders the scan as a reader call over the files of the partitions it reads, which
+# holds whether Glue filtered the list or the scan pruned it. The 2/2 above is what says Glue did
+query II
+EXPLAIN (SQL) SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a';
+----
+sql	<REGEX>:.*read_parquet.*
+
+query II
+EXPLAIN (SQL) SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a';
+----
+sql	<!REGEX>:.*dt=b.*
+
+statement ok
+DROP TABLE my_datalake.default.gpf_path;
+
+#---------------------------------------------------------------------------
 # a copy of the scan, made after the filters were pushed down: the window self
 # join rewrite reads the table through one, and it has to find the partitions
 # Glue filtered rather than fetch them again
@@ -777,7 +821,7 @@ statement ok
 CREATE TABLE my_datalake.default.gpf_plan_copy (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_plan_copy VALUES (1, 'a'), (2, 'a'), (3, 'b');
+INSERT INTO my_datalake.default.gpf_plan_copy VALUES (1, 'a'), (2, 'a'), (3, 'b'), (4, 'c'), (5, 'd');
 
 foreach pushdown false true
 
@@ -801,7 +845,88 @@ SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.default.gpf_plan_cop
 1	2
 2	2
 
+# The partitions a scan read are kept on the scan, which a copy shares, so a second scan of the
+# table with another filter must not be answered with the first scan's partitions. The filters below
+# match a different number of partitions each, so EXPLAIN shows which list each scan was given:
+# three partitions for the IN and one for the equality, never the same list twice.
+#
+# a copy made after the filters were pushed down, beside a scan of the same table filtered differently
+query II
+SELECT id, c FROM (
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_plan_copy
+    WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+) ORDER BY id;
+----
+1	2
+2	2
+3	1
+4	1
+5	0
+
+# two scans of the table with different filters, neither of them a copy
+query I
+SELECT id FROM (
+    SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+) ORDER BY id;
+----
+1
+2
+3
+4
+5
+
+# one CTE read twice, filtered differently on each side
+query I
+WITH plan_copy AS (SELECT id, dt FROM my_datalake.default.gpf_plan_copy)
+SELECT id FROM (
+    SELECT id FROM plan_copy WHERE dt IN ('a', 'b', 'c') UNION ALL SELECT id FROM plan_copy WHERE dt = 'd'
+) ORDER BY id;
+----
+1
+2
+3
+4
+5
+
 endloop
+
+# with the pushdown on, EXPLAIN shows which list each scan was given: three partitions for the IN
+# and one for the equality, never the same list twice
+query II
+EXPLAIN SELECT id, c FROM (
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_plan_copy
+    WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+);
+----
+physical_plan	<REGEX>:.*Scanning Files: 3/3.*
+
+query II
+EXPLAIN SELECT id, c FROM (
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_plan_copy
+    WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+);
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
+
+query II
+EXPLAIN SELECT id FROM (
+    SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+);
+----
+physical_plan	<REGEX>:.*Scanning Files: 3/3.*
+
+query II
+EXPLAIN SELECT id FROM (
+    SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+);
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 statement ok
 DROP TABLE my_datalake.default.gpf_plan_copy;
@@ -877,6 +1002,27 @@ query I
 SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-target'] = 'AWSGlue.GetPartitions';
 ----
 1
+
+# a copy of a scan beside a scan of the same table filtered differently: the copy shares the first
+# scan's partitions, the second scan fetches its own
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+SELECT id, c FROM (
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-01'
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-03'
+) ORDER BY id;
+----
+1	2
+2	2
+5	0
+6	0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-target'] = 'AWSGlue.GetPartitions';
+----
+2
 
 #---------------------------------------------------------------------------
 # two filters that keep the same partitions are written the same way, so the two

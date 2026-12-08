@@ -2,6 +2,7 @@
 
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/value.hpp"
 
 namespace duckdb {
@@ -31,6 +32,9 @@ struct GlueTypes {
 	//! Whether two Glue column types read as the same DuckDB type, so 'int' and 'integer' agree; types that do not
 	//! parse are compared as Hive compares them, ignoring case and whitespace
 	static bool SameColumnType(const string &a, const string &b);
+	//! Dates Glue and DuckDB agree on. They part ways over the ten days the Gregorian switch skipped,
+	//! 1582-10-05 to 1582-10-24, which Glue rolls forward because it reads anything earlier with a Julian calendar
+	static bool IsGlueDate(date_t date);
 };
 
 } // namespace duckdb

@@ -350,6 +350,28 @@ TEST_CASE("Glue partition matcher: an OR needs every branch", "[glue_partition_e
 	REQUIRE(Match(std::move(partial)).empty());
 }
 
+TEST_CASE("Glue partition matcher: an OR inside an OR", "[glue_partition_expression]") {
+	// SQL cannot produce this: the parser merges a conjunction into a parent of the same type. One built
+	// afterwards is flattened here instead, since an OR of ORs selects what one flat OR of them all does
+	vector<unique_ptr<Expression>> inner;
+	inner.push_back(Compare(ExpressionType::COMPARE_EQUAL, Col(0), Const(Value("b"))));
+	inner.push_back(Compare(ExpressionType::COMPARE_EQUAL, Col(0), Const(Value("c"))));
+	vector<unique_ptr<Expression>> branches;
+	branches.push_back(Compare(ExpressionType::COMPARE_EQUAL, Col(0), Const(Value("a"))));
+	branches.push_back(Conjunction(ExpressionType::CONJUNCTION_OR, std::move(inner)));
+	vector<unique_ptr<Expression>> filters;
+	filters.push_back(Conjunction(ExpressionType::CONJUNCTION_OR, std::move(branches)));
+	auto matched = Match(std::move(filters));
+	REQUIRE(matched.size() == 1);
+	REQUIRE(matched[0].complete);
+	// three branches, not two with one of them nested
+	REQUIRE(matched[0].any_of.size() == 3);
+	for (auto &conjunct : matched[0].any_of) {
+		REQUIRE(conjunct.all_of.size() == 1);
+		REQUIRE(conjunct.all_of[0].key_index == 0);
+	}
+}
+
 TEST_CASE("Glue partition matcher: an OR of ANDs, and the filter index", "[glue_partition_expression]") {
 	vector<unique_ptr<Expression>> filters;
 	// a filter of its own first, so the OR is filter 1

@@ -31,7 +31,6 @@ public:
 
 private:
 	optional_idx PartitionKeyOf(const Expression &expr) const;
-	bool TryMatchConjunct(const Expression &filter, GluePartitionConjunct &conjunct, bool &complete) const;
 	bool TryMatchTerms(const Expression &filter, vector<GluePartitionTerm> &terms) const;
 
 	TableIndex table_index;
@@ -43,6 +42,9 @@ private:
 //! Finds the partition key behind a column reference, if the column is one of this scan's keys
 optional_idx GlueFilterMatcher::PartitionKeyOf(const Expression &expr) const {
 	if (expr.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return optional_idx();
+	}
+	if (expr.GetExpressionClass() != BoundColumnRefExpression::TYPE) {
 		return optional_idx();
 	}
 	auto &colref = expr.Cast<BoundColumnRefExpression>();
@@ -59,7 +61,8 @@ optional_idx GlueFilterMatcher::PartitionKeyOf(const Expression &expr) const {
 
 //! Pulls the value out of a constant, and nothing out of anything else
 static optional_ptr<const Value> ConstantOf(const Expression &expr) {
-	if (expr.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+	if (expr.GetExpressionType() != ExpressionType::VALUE_CONSTANT ||
+	    expr.GetExpressionClass() != BoundConstantExpression::TYPE) {
 		return nullptr;
 	}
 	return &expr.Cast<BoundConstantExpression>().GetValue();
@@ -81,6 +84,9 @@ bool GlueFilterMatcher::TryMatchTerms(const Expression &filter, vector<GlueParti
 	auto type = filter.GetExpressionType();
 	switch (type) {
 	case ExpressionType::COMPARE_IN: {
+		if (filter.GetExpressionClass() != BoundOperatorExpression::TYPE) {
+			return false;
+		}
 		GluePartitionTerm term;
 		term.key_index = key_index.GetIndex();
 		term.comparison = type;
@@ -99,6 +105,9 @@ bool GlueFilterMatcher::TryMatchTerms(const Expression &filter, vector<GlueParti
 		return true;
 	}
 	case ExpressionType::COMPARE_BETWEEN: {
+		if (filter.GetExpressionClass() != BoundFunctionExpression::TYPE) {
+			return false;
+		}
 		auto &between = filter.Cast<BoundFunctionExpression>();
 		if (!BoundBetweenExpression::HasValidBindData(between)) {
 			return false;
@@ -115,7 +124,8 @@ bool GlueFilterMatcher::TryMatchTerms(const Expression &filter, vector<GlueParti
 	default:
 		break;
 	}
-	if (!BoundComparisonExpression::IsComparison(filter)) {
+	if (!BoundComparisonExpression::IsComparison(filter) ||
+	    filter.GetExpressionClass() != BoundFunctionExpression::TYPE) {
 		return false;
 	}
 	// GetComparedExpression gave the one side that is not a constant, so the other side is the value, if it has one
@@ -128,39 +138,47 @@ bool GlueFilterMatcher::TryMatchTerms(const Expression &filter, vector<GlueParti
 	return true;
 }
 
-//! Collects the terms an AND holds. A lone comparison counts as a one-term AND
-bool GlueFilterMatcher::TryMatchConjunct(const Expression &filter, GluePartitionConjunct &conjunct,
-                                         bool &complete) const {
-	if (filter.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
-		return TryMatchTerms(filter, conjunct.all_of);
-	}
-	// losing a term of an AND only widens what Glue returns, so keep the rest
-	for (auto &child : filter.Cast<BoundConjunctionExpression>().GetChildren()) {
-		complete = TryMatchTerms(*child, conjunct.all_of) && complete;
-	}
-	return !conjunct.all_of.empty();
-}
-
-//! Collects the conjuncts an OR holds. Anything that is not an OR is a single conjunct
+//! Collects one filter as the conjuncts of an OR, the terms of an AND, or a lone term
 bool GlueFilterMatcher::TryMatchFilter(const Expression &filter, vector<GluePartitionConjunct> &any_of,
                                        bool &complete) const {
-	if (filter.GetExpressionType() != ExpressionType::CONJUNCTION_OR) {
+	switch (filter.GetExpressionType()) {
+	case ExpressionType::CONJUNCTION_OR: {
+		if (filter.GetExpressionClass() != BoundConjunctionExpression::TYPE) {
+			return false;
+		}
+		// an OR has to go whole: losing a branch would narrow what Glue returns, and a partition with it.
+		// A branch is an AND or a term, and an OR of ORs selects what one flat OR of them all does
+		for (auto &child : filter.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (!TryMatchFilter(*child, any_of, complete)) {
+				return false;
+			}
+		}
+		return !any_of.empty();
+	}
+	case ExpressionType::CONJUNCTION_AND: {
+		if (filter.GetExpressionClass() != BoundConjunctionExpression::TYPE) {
+			return false;
+		}
+		// losing a term of an AND only widens what Glue returns, so the rest still goes
 		GluePartitionConjunct conjunct;
-		if (!TryMatchConjunct(filter, conjunct, complete)) {
+		for (auto &child : filter.Cast<BoundConjunctionExpression>().GetChildren()) {
+			complete = TryMatchTerms(*child, conjunct.all_of) && complete;
+		}
+		if (conjunct.all_of.empty()) {
 			return false;
 		}
 		any_of.push_back(std::move(conjunct));
 		return true;
 	}
-	// an OR has to go whole: losing a branch would narrow what Glue returns, and a partition with it
-	for (auto &child : filter.Cast<BoundConjunctionExpression>().GetChildren()) {
+	default: {
 		GluePartitionConjunct conjunct;
-		if (!TryMatchConjunct(*child, conjunct, complete)) {
+		if (!TryMatchTerms(filter, conjunct.all_of)) {
 			return false;
 		}
 		any_of.push_back(std::move(conjunct));
+		return true;
 	}
-	return !any_of.empty();
+	}
 }
 
 //! Walks the scan's filter list, keeping the ones Glue can compare and where each came from
@@ -188,8 +206,10 @@ static const case_insensitive_set_t GLUE_RESERVED_KEYWORDS = {
     "CREATE",  "SELECT",  "OFFSET",  "EXISTS",  "HAVING",   "INSERT",   "UPDATE",   "VALUES", "ESCAPE",
     "PRIMARY", "NATURAL", "REPLACE", "BETWEEN", "TRUNCATE", "DISTINCT", "INTERSECT"};
 
-//! How Glue compares a key's values, which decides how we write a literal for it
-enum class GluePartitionType : uint8_t { UNSUPPORTED, STRING, INTEGER, DATE };
+//! How to write a literal for a key, not what type the key is: NUMBER covers every integer width,
+//! since Glue reads them all as bare digits. The key's own type is 'key_type' below, which is what
+//! decides whether a value may be sent for it
+enum class GluePartitionType : uint8_t { UNSUPPORTED, STRING, NUMBER, DATE };
 
 //! Read from the Glue type, not DuckDB's, which flattens string, varchar(n) and char(n) into one VARCHAR. Only three
 //! kinds go to Glue for now: string and varchar(n), the integer widths, and date. The rest - decimal, timestamp,
@@ -201,25 +221,12 @@ static GluePartitionType GluePartitionTypeOf(const string &glue_type) {
 	}
 	if (name == "tinyint" || name == "smallint" || name == "int" || name == "integer" || name == "bigint" ||
 	    name == "long") {
-		return GluePartitionType::INTEGER;
+		return GluePartitionType::NUMBER;
 	}
 	if (name == "date") {
 		return GluePartitionType::DATE;
 	}
 	return GluePartitionType::UNSUPPORTED;
-}
-
-//! Dates Glue and DuckDB agree on. They part ways over the ten days the Gregorian switch skipped, 1582-10-05 to
-//! 1582-10-24, which Glue rolls forward because it reads anything earlier with a Julian calendar
-static bool IsGlueDate(date_t date) {
-	if (!date.IsFinite()) {
-		return false;
-	}
-	auto year = Date::ExtractYear(date);
-	if (year < 1 || year > 9999) {
-		return false;
-	}
-	return date < Date::FromDate(1582, 10, 5) || date > Date::FromDate(1582, 10, 24);
 }
 
 //! A name Glue's parser will take for a column: letters, digits and underscores, and not a keyword
@@ -243,12 +250,12 @@ static bool TryGlueLiteral(const Value &value, GluePartitionType type, const Log
 		return false;
 	}
 	switch (type) {
-	case GluePartitionType::INTEGER:
+	case GluePartitionType::NUMBER:
 		result = value.ToString();
 		return true;
 	case GluePartitionType::DATE: {
 		auto date = value.GetValue<date_t>();
-		if (!IsGlueDate(date)) {
+		if (!GlueTypes::IsGlueDate(date)) {
 			return false;
 		}
 		result = "'" + Date::ToString(date) + "'";
