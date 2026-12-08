@@ -120,6 +120,8 @@ public:
 	HiveMultiFileList(ClientContext &context, shared_ptr<HiveScanInfo> scan_info, vector<idx_t> partition_indexes);
 	//! Every partition of the table, resolved when PartitionIndexes() is first asked
 	HiveMultiFileList(ClientContext &context, shared_ptr<HiveScanInfo> scan_info);
+	//! Logs the listing a scan that stopped early (LIMIT) left unfinished
+	~HiveMultiFileList() override;
 
 	//! The partitions to read, as indexes into HiveScanInfo::Partitions()
 	shared_ptr<const vector<idx_t>> PartitionIndexes() const;
@@ -154,12 +156,31 @@ private:
 	//! A listing we still have to do: either the table root (covering the partitions under it) or a batch of
 	//! partitions that each get their own listing
 	struct ListingJob {
+		ListingJob(bool root_p, vector<idx_t> partitions_p) : root(root_p), partitions(std::move(partitions_p)) {
+		}
+
 		bool root;
 		vector<idx_t> partitions;
+		//! Set by the first expansion that runs the job
+		bool started = false;
+		//! Where a root listing has got to in the query's listing of the root
+		MultiFileListScanData root_scan;
+		//! The partitions a root listing reads
+		unordered_set<idx_t> reading;
+		//! The time spent listing (not reading files between the pages of a root listing)
+		double seconds = 0;
+		//! How many files the list had when the job started
+		idx_t files_before = 0;
 	};
 	//! Decide the listings from the partitions to read (once, under the lock)
 	void PlanListings() const;
-	void ListRoot(const vector<idx_t> &partitions) const;
+	//! Logs the 'listing' event of 'listing_jobs[next_job]' with the files it added so far; 'stopped_early' when the
+	//! scan ended before the listing did
+	void LogListing(bool stopped_early) const;
+	//! Continues the recursive listing of the table root: fetches pages only until it adds a data file (of one of
+	//! the job's partitions when the table is partitioned), then takes the rest of the pages already fetched. Returns
+	//! false once the listing is done, so a scan that stops early (LIMIT) stops the listing too
+	bool ListRootUntilFile(ListingJob &job) const;
 	//! Lists the directories of 'partition_indexes' in parallel
 	void ListPartitions(const vector<idx_t> &partition_indexes) const;
 	//! The files of the partitions the fetched pages of the root listing hold completely, fetching more only until
@@ -195,6 +216,9 @@ private:
 	mutable vector<ListingJob> listing_jobs;
 	//! The next entry of 'listing_jobs' to run
 	mutable idx_t next_job = 0;
+	//! '<write id>_' while the statement writes the table it reads (INSERT INTO t SELECT ... FROM t): the files it
+	//! writes, which a listing continued after the write started can see, are not read
+	mutable string own_write_prefix;
 	//! The paths already in 'expanded_files'
 	mutable unordered_set<string> listed_files;
 	//! ComparableLocation of a registered partition location to its index in HiveScanInfo::Partitions(): the first
