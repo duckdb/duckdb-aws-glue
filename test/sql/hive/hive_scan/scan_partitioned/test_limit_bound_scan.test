@@ -1,8 +1,9 @@
 # name: test/sql/hive/hive_scan/scan_partitioned/test_limit_bound_scan.test
-# description: A scan that only a constant LIMIT and projections read is planned without an estimate, so planning it
-#              loads no partitions and lists nothing; any other plan is estimated as before. moto ignores the Segment
-#              of GetPartitions, so a partition load is one request here.
+# description: A scan that only a constant LIMIT and projections read is planned without an estimate
 # group: [scan_partitioned]
+
+# Planning it loads no partitions and lists nothing; any other plan is estimated as before. moto ignores the Segment
+# of GetPartitions, so a partition load is one request here.
 
 require httpfs
 
