@@ -1,0 +1,60 @@
+# name: benchmark/limit_preview_partitioned_table.benchmark
+# description: Plan (EXPLAIN) SELECT * FROM t LIMIT 10 of a partitioned Hive table in the local Glue (moto) + S3, with slow file reads
+# group: [limit_bound]
+
+# The scan is planned without an estimate, so planning it opens no file. Sampling it for an estimate again would load
+# the partitions, list one and open and read a footer, each file open and read 200 ms here.
+
+name Plan a 10 row preview of a partitioned hive table
+group limit_bound
+
+require parquet
+
+require httpfs
+
+require glue
+
+cache glue_limit_preview.duckdb
+
+load
+CREATE SECRET (
+    TYPE S3,
+    KEY_ID 'minio',
+    SECRET 'minio123',
+    REGION 'us-east-1',
+    ENDPOINT 'localhost:9100',
+    USE_SSL false,
+    URL_STYLE 'path'
+);
+ATTACH '123456789012' AS my_datalake (
+    TYPE glue,
+    ENDPOINT 'http://localhost:5555',
+    DEFAULT_LOCATION 's3://glue-test/warehouse/benchmark'
+);
+CREATE SCHEMA IF NOT EXISTS my_datalake.bench_limit_preview;
+CREATE TABLE IF NOT EXISTS my_datalake.bench_limit_preview.events PARTITIONED BY (dt) AS
+    SELECT i AS id, 'payload_' || i AS payload, strftime(DATE '2026-01-01' + (i % 100)::INTEGER, '%Y-%m-%d') AS dt
+    FROM range(0, 100000) t(i);
+
+reload
+CREATE SECRET (
+    TYPE S3,
+    KEY_ID 'minio',
+    SECRET 'minio123',
+    REGION 'us-east-1',
+    ENDPOINT 'localhost:9100',
+    USE_SSL false,
+    URL_STYLE 'path'
+);
+ATTACH '123456789012' AS my_datalake (
+    TYPE glue,
+    ENDPOINT 'http://localhost:5555',
+    DEFAULT_LOCATION 's3://glue-test/warehouse/benchmark'
+);
+SET enable_external_file_cache=false;
+SET debug_fs_delay_mean_ms=200;
+
+run
+SET enable_external_file_cache=false;
+SET debug_fs_delay_mean_ms=200;
+EXPLAIN SELECT * FROM my_datalake.bench_limit_preview.events LIMIT 10;
