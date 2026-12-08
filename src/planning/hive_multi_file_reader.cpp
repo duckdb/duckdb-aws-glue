@@ -352,10 +352,8 @@ HiveMultiFileList::HiveMultiFileList(ClientContext &context, shared_ptr<HiveScan
     : LazyMultiFileList(&context.GetContext()), client_context(context), scan_info(std::move(scan_info_p)) {
 }
 
-HiveMultiFileList::RunningJob::RunningJob() = default;
-
 HiveMultiFileList::~HiveMultiFileList() {
-	if (!running) {
+	if (next_job >= listing_jobs.size() || !listing_jobs[next_job].started) {
 		return;
 	}
 	try {
@@ -641,7 +639,7 @@ void HiveMultiFileList::AddFile(OpenFileInfo file, optional_idx partition_index)
 	expanded_files.push_back(std::move(file));
 }
 
-bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const {
+bool HiveMultiFileList::ListRootUntilFile(ListingJob &job) const {
 	auto root = scan_info->root_location;
 	StringUtil::RTrim(root, "/");
 	if (root.empty()) {
@@ -651,9 +649,9 @@ bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const
 	shared_ptr<const vector<GluePartitionInfo>> all;
 	if (partitioned) {
 		all = scan_info->Partitions(client_context);
-		if (running->root_scan.current_file_idx == DConstants::INVALID_INDEX) {
-			running->reading.clear();
-			for (auto partition_index : partitions) {
+		if (job.root_scan.current_file_idx == DConstants::INVALID_INDEX) {
+			job.reading.clear();
+			for (auto partition_index : job.partitions) {
 				auto &partition = (*all)[partition_index];
 				if (partition.values.size() != scan_info->partition_keys.size()) {
 					throw InvalidInputException("Partition [%s] of Hive table '%s' has %d values but the table has "
@@ -661,7 +659,7 @@ bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const
 					                            StringUtil::Join(partition.values, ", "), scan_info->Describe(),
 					                            partition.values.size(), scan_info->partition_keys.size());
 				}
-				running->reading.insert(partition_index);
+				job.reading.insert(partition_index);
 			}
 		}
 		BuildPartitionLocations();
@@ -683,8 +681,8 @@ bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const
 		if (!partition_index.IsValid()) {
 			return;
 		}
-		ThrowIfLocationShared(partition_index.GetIndex(), running->reading);
-		if (!running->reading.count(partition_index.GetIndex())) {
+		ThrowIfLocationShared(partition_index.GetIndex(), job.reading);
+		if (!job.reading.count(partition_index.GetIndex())) {
 			return;
 		}
 		lock_guard<mutex> guard(scan_info->file_partitions_lock);
@@ -699,7 +697,7 @@ bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const
 	HiveQueryCache::Get(client_context)
 	    ->ReadDirectoryListing(client_context, root, CacheListings(client_context, *scan_info),
 	                           [&](MultiFileList &listing) {
-		                           auto &root_scan = running->root_scan;
+		                           auto &root_scan = job.root_scan;
 		                           if (root_scan.current_file_idx == DConstants::INVALID_INDEX) {
 			                           listing.InitializeScan(root_scan);
 		                           }
@@ -721,7 +719,7 @@ bool HiveMultiFileList::ListRootUntilFile(const vector<idx_t> &partitions) const
 	return !listing_done;
 }
 
-//! '<write id>_', the start of the names of the files the running statement writes into the scanned table, or empty
+//! The file name prefix ('<write id>_') of the current statement's write into this table, or empty if none
 static string RunningWritePrefix(ClientContext &context, const HiveScanInfo &scan_info) {
 	if (scan_info.catalog_name.empty()) {
 		return string();
@@ -743,15 +741,15 @@ bool HiveMultiFileList::ExpandNextPath() const {
 	}
 	// a listing that fails is not done: the next expansion tries it again
 	auto &job = listing_jobs[next_job];
-	if (!running) {
+	if (!job.started) {
 		if (!scan_info->partition_keys.empty()) {
 			auto partitions = scan_info->Partitions(client_context);
 			for (auto partition_index : job.partitions) {
 				scan_info->VerifyConsistentPartitionSerDe((*partitions)[partition_index]);
 			}
 		}
-		running.emplace();
-		running->files_before = expanded_files.size();
+		job.started = true;
+		job.files_before = expanded_files.size();
 	}
 	own_write_prefix = RunningWritePrefix(client_context, *scan_info);
 	Profiler timer;
@@ -759,18 +757,17 @@ bool HiveMultiFileList::ExpandNextPath() const {
 	bool done = true;
 	if (job.root) {
 		// the root is listed a page at a time: the job is done once its listing is
-		done = !ListRootUntilFile(job.partitions);
+		done = !ListRootUntilFile(job);
 	} else {
 		ListPartitions(job.partitions);
 	}
 	timer.End();
-	running->seconds += timer.Elapsed();
+	job.seconds += timer.Elapsed();
 	if (!done) {
 		return true;
 	}
 	LogListing(false);
 	next_job++;
-	running.reset();
 	return true;
 }
 
@@ -781,8 +778,8 @@ void HiveMultiFileList::LogListing(bool stopped_early) const {
 	if (partitioned) {
 		event.partitions_read = job.partitions.size();
 	}
-	event.files = expanded_files.size() - running->files_before;
-	event.duration_ms = running->seconds * 1000;
+	event.files = expanded_files.size() - job.files_before;
+	event.duration_ms = job.seconds * 1000;
 	event.detail = job.root ? (partitioned ? "root" : "table") : "partition";
 	if (stopped_early) {
 		// the files and time up to where the scan stopped, not the whole listing
