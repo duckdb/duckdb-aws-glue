@@ -10,6 +10,8 @@ require glue
 
 require-env GLUE_CATALOG_ID
 
+require-env GLUE_TEST_DB
+
 statement ok
 attach '{GLUE_CATALOG_ID}' as my_datalake (
     TYPE glue,
@@ -18,14 +20,14 @@ attach '{GLUE_CATALOG_ID}' as my_datalake (
 );
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_orders;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_orders;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_orders (id INTEGER, dt VARCHAR, n INTEGER) PARTITIONED BY (dt, n);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_orders (id INTEGER, dt VARCHAR, n INTEGER) PARTITIONED BY (dt, n);
 
 # six partitions
 statement ok
-INSERT INTO my_datalake.default.gpf_orders VALUES
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_orders VALUES
     (1, '2024-01-01', 1), (2, '2024-01-01', 2), (3, '2024-01-02', 1),
     (4, '2024-01-02', 2), (5, '2024-01-03', 1), (6, '2024-01-03', 2);
 
@@ -33,13 +35,13 @@ INSERT INTO my_datalake.default.gpf_orders VALUES
 # 'eager' by default: every partition is fetched and the scan prunes on their values
 #---------------------------------------------------------------------------
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-02' ORDER BY id;
 ----
 3
 4
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-02';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/6.*
 
@@ -50,43 +52,43 @@ SET glue_partition_filter_pushdown = true;
 # filters Glue applies
 #---------------------------------------------------------------------------
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-02' ORDER BY id;
 ----
 3
 4
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-02';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 # an integer key
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE n = 1 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n = 1 ORDER BY id;
 ----
 1
 3
 5
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE n = 1;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n = 1;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/3.*
 
 # a range on a string key and an integer key together
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt >= '2024-01-02' AND n > 1 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt >= '2024-01-02' AND n > 1 ORDER BY id;
 ----
 4
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt >= '2024-01-02' AND n > 1;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt >= '2024-01-02' AND n > 1;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt IN ('2024-01-01', '2024-01-03') ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt IN ('2024-01-01', '2024-01-03') ORDER BY id;
 ----
 1
 2
@@ -94,12 +96,12 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt IN ('2024-01-01', '2024-0
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt IN ('2024-01-01', '2024-01-03');
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt IN ('2024-01-01', '2024-01-03');
 ----
 physical_plan	<REGEX>:.*Scanning Files: 4/4.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt BETWEEN '2024-01-01' AND '2024-01-02' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt BETWEEN '2024-01-01' AND '2024-01-02' ORDER BY id;
 ----
 1
 2
@@ -107,12 +109,12 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt BETWEEN '2024-01-01' AND 
 4
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt BETWEEN '2024-01-01' AND '2024-01-02';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt BETWEEN '2024-01-01' AND '2024-01-02';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 4/4.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' OR n = 2 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-01' OR n = 2 ORDER BY id;
 ----
 1
 2
@@ -120,12 +122,12 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' OR n = 2 O
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' OR n = 2;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-01' OR n = 2;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 4/4.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt <> '2024-01-01' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt <> '2024-01-01' ORDER BY id;
 ----
 3
 4
@@ -134,45 +136,45 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt <> '2024-01-01' ORDER BY 
 
 # the constant on the left: the expression rewriter puts the key back on the left, so these are still sent
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE '2024-01-01' = dt;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE '2024-01-01' = dt;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE 2 = n;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE 2 = n;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/3.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE '2024-01-02' < dt ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE '2024-01-02' < dt ORDER BY id;
 ----
 5
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE '2024-01-02' < dt;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE '2024-01-02' < dt;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 # only the filter on the partition key is sent, not the one on a data column
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02' AND id > 3 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-02' AND id > 3 ORDER BY id;
 ----
 4
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-02' AND id > 3;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-02' AND id > 3;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 # no partition matches
 query I
-SELECT count(*) FROM my_datalake.default.gpf_orders WHERE dt = '2023-12-31';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2023-12-31';
 ----
 0
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2023-12-31';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2023-12-31';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/0.*
 
@@ -183,14 +185,14 @@ physical_plan	<REGEX>:.*Scanning Files: 0/0.*
 #---------------------------------------------------------------------------
 # every branch is sent whole: Glue answers with the two partitions the filter keeps
 query I
-SELECT id FROM my_datalake.default.gpf_orders
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (dt = '2024-01-01' AND n = 1) OR (dt = '2024-01-03' AND n = 2) ORDER BY id;
 ----
 1
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (dt = '2024-01-01' AND n = 1) OR (dt = '2024-01-03' AND n = 2);
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
@@ -198,21 +200,21 @@ physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 # each branch keeps its filter on the key and leaves out the one on the data column: the
 # four partitions of the two keys are fetched, and every one is read to apply the rest
 query I
-SELECT id FROM my_datalake.default.gpf_orders
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (dt = '2024-01-01' AND id = 1) OR (dt = '2024-01-02' AND id = 3) ORDER BY id;
 ----
 1
 3
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (dt = '2024-01-01' AND id = 1) OR (dt = '2024-01-02' AND id = 3);
 ----
 physical_plan	<REGEX>:.*Scanning Files: 4/4.*
 
 # a branch of three terms, one of them on a data column: the other two are still sent
 query I
-SELECT id FROM my_datalake.default.gpf_orders
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (dt = '2024-01-01' AND n = 1 AND id > 0) OR dt = '2024-01-03' ORDER BY id;
 ----
 1
@@ -220,7 +222,7 @@ WHERE (dt = '2024-01-01' AND n = 1 AND id > 0) OR dt = '2024-01-03' ORDER BY id;
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (dt = '2024-01-01' AND n = 1 AND id > 0) OR dt = '2024-01-03';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/3.*
@@ -228,20 +230,20 @@ physical_plan	<REGEX>:.*Scanning Files: 3/3.*
 # an OR under an AND: the AND arrives as one filter per side, so the OR is a filter of
 # its own and is sent, where as a branch of an outer OR it could not have been
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' AND (n = 1 OR n = 2) ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-01' AND (n = 1 OR n = 2) ORDER BY id;
 ----
 1
 2
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' AND (n = 1 OR n = 2);
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-01' AND (n = 1 OR n = 2);
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 # a branch whose every term is one Glue has no operator for: the branch holds no term at
 # all, so the filter is not sent and the scan prunes on the partition values
 query I
-SELECT id FROM my_datalake.default.gpf_orders
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (right(dt, 2) = '01' AND n IS DISTINCT FROM 1) OR dt = '2024-01-03' ORDER BY id;
 ----
 2
@@ -249,7 +251,7 @@ WHERE (right(dt, 2) = '01' AND n IS DISTINCT FROM 1) OR dt = '2024-01-03' ORDER 
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders
 WHERE (right(dt, 2) = '01' AND n IS DISTINCT FROM 1) OR dt = '2024-01-03';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/6.*
@@ -259,72 +261,72 @@ physical_plan	<REGEX>:.*Scanning Files: 3/6.*
 #---------------------------------------------------------------------------
 # a function of the key
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE right(dt, 2) = '02' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE right(dt, 2) = '02' ORDER BY id;
 ----
 3
 4
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE right(dt, 2) = '02';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE right(dt, 2) = '02';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/6.*
 
 # IS [NOT] DISTINCT FROM, which Glue does not have
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE n IS DISTINCT FROM 1 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n IS DISTINCT FROM 1 ORDER BY id;
 ----
 2
 4
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE n IS DISTINCT FROM 1;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n IS DISTINCT FROM 1;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/6.*
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE n IS NOT DISTINCT FROM 1;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n IS NOT DISTINCT FROM 1;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/6.*
 
 # date functions over the key
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE day(dt::DATE) = 3 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE day(dt::DATE) = 3 ORDER BY id;
 ----
 5
 6
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE day(dt::DATE) = 3;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE day(dt::DATE) = 3;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/6.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE date_diff('day', dt::DATE, DATE '2024-01-03') = 1 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE date_diff('day', dt::DATE, DATE '2024-01-03') = 1 ORDER BY id;
 ----
 3
 4
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE date_diff('day', dt::DATE, DATE '2024-01-03') = 1;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE date_diff('day', dt::DATE, DATE '2024-01-03') = 1;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/6.*
 
 # LIKE
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt LIKE '%-02' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt LIKE '%-02' ORDER BY id;
 ----
 3
 4
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt LIKE '%-02';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt LIKE '%-02';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/6.*
 
 # OR with a data column: not a filter on the partition columns at all
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' OR id = 5 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-01' OR id = 5 ORDER BY id;
 ----
 1
 2
@@ -332,32 +334,32 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' OR id = 5 
 
 # a quote in the literal, and a range with a literal that is not ASCII
 query I
-SELECT count(*) FROM my_datalake.default.gpf_orders WHERE dt = 'it''s';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = 'it''s';
 ----
 0
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt = 'it''s';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = 'it''s';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/6.*
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_orders WHERE dt > 'é';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt > 'é';
 ----
 0
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE dt > 'é';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt > 'é';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/6.*
 
 # a literal of another type than the key
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE n = 1.5 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n = 1.5 ORDER BY id;
 ----
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_orders WHERE n = 1.5;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n = 1.5;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/6.*
 
@@ -366,92 +368,92 @@ physical_plan	<REGEX>:.*Scanning Files: 0/6.*
 # numbers, not as strings
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_ymd;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_ymd;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_ymd (id INTEGER, y INTEGER, m INTEGER, d INTEGER) PARTITIONED BY (y, m, d);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_ymd (id INTEGER, y INTEGER, m INTEGER, d INTEGER) PARTITIONED BY (y, m, d);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_ymd VALUES (1, 2024, 1, 5), (2, 2024, 1, 15), (3, 2024, 2, 1), (4, 2025, 1, 5);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_ymd VALUES (1, 2024, 1, 5), (2, 2024, 1, 15), (3, 2024, 2, 1), (4, 2025, 1, 5);
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_ymd WHERE y = 2024 AND m = 1 AND d = 15;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_ymd WHERE y = 2024 AND m = 1 AND d = 15;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 # numerically: '5' is not above '10', though it is as a string
 query I
-SELECT id FROM my_datalake.default.gpf_ymd WHERE y = 2024 AND d >= 10;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_ymd WHERE y = 2024 AND d >= 10;
 ----
 2
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_ymd WHERE y = 2024 AND d >= 10;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_ymd WHERE y = 2024 AND d >= 10;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_ymd WHERE m IN (1, 2) AND y = 2024 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_ymd WHERE m IN (1, 2) AND y = 2024 ORDER BY id;
 ----
 1
 2
 3
 
 query I
-SELECT id FROM my_datalake.default.gpf_ymd WHERE d BETWEEN 5 AND 15 AND y = 2024 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_ymd WHERE d BETWEEN 5 AND 15 AND y = 2024 ORDER BY id;
 ----
 1
 2
 
 statement ok
-DROP TABLE my_datalake.default.gpf_ymd;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_ymd;
 
 #---------------------------------------------------------------------------
 # a partition key named like a word Glue's expression parser reserves: that filter
 # is not sent, while the filter on the other key still is
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_keyword;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_keyword;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_keyword (id INTEGER, "values" VARCHAR, dt VARCHAR) PARTITIONED BY ("values", dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_keyword (id INTEGER, "values" VARCHAR, dt VARCHAR) PARTITIONED BY ("values", dt);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_keyword VALUES (1, 'a', 'd1'), (2, 'b', 'd1'), (3, 'a', 'd2');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_keyword VALUES (1, 'a', 'd1'), (2, 'b', 'd1'), (3, 'a', 'd2');
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_keyword WHERE "values" = 'a';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_keyword WHERE "values" = 'a';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/3.*
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_keyword WHERE dt = 'd1';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_keyword WHERE dt = 'd1';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_keyword WHERE "values" = 'a' AND dt = 'd2';
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_keyword WHERE "values" = 'a' AND dt = 'd2';
 ----
 3
 
 statement ok
-DROP TABLE my_datalake.default.gpf_keyword;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_keyword;
 
 #---------------------------------------------------------------------------
 # a NULL partition value, which Glue holds as a string and compares as one
 #---------------------------------------------------------------------------
 statement ok
-INSERT INTO my_datalake.default.gpf_orders VALUES (7, NULL, NULL);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_orders VALUES (7, NULL, NULL);
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE n >= 2 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE n >= 2 ORDER BY id;
 ----
 2
 4
 6
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt <> '2024-01-01' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt <> '2024-01-01' ORDER BY id;
 ----
 3
 4
@@ -459,7 +461,7 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt <> '2024-01-01' ORDER BY 
 6
 
 query I
-SELECT id FROM my_datalake.default.gpf_orders WHERE dt IS NULL;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt IS NULL;
 ----
 7
 
@@ -467,101 +469,101 @@ SELECT id FROM my_datalake.default.gpf_orders WHERE dt IS NULL;
 # integer widths and every comparison
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_cov_i;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_cov_i;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_cov_i (id INTEGER, t TINYINT, s SMALLINT, n INTEGER, b BIGINT) PARTITIONED BY (t, s, n, b);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_cov_i (id INTEGER, t TINYINT, s SMALLINT, n INTEGER, b BIGINT) PARTITIONED BY (t, s, n, b);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_cov_i VALUES
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_cov_i VALUES
   (1, -5, -300, -70000, -5000000000), (2, 0, 0, 0, 0), (3, 5, 300, 70000, 5000000000);
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE t = 5;
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE t = 5;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE s < 0;
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE s < 0;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE n >= 0;
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE n >= 0;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE b <> 0;
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE b <> 0;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE b IN (-5000000000, 5000000000);
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE b IN (-5000000000, 5000000000);
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE n BETWEEN -70000 AND 0;
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE n BETWEEN -70000 AND 0;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_i WHERE 0 > s;
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE 0 > s;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_cov_i WHERE t <= 0 AND s >= -300 AND n < 70000 AND b <> 0 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE t <= 0 AND s >= -300 AND n < 70000 AND b <> 0 ORDER BY id;
 ----
 1
 
 # a NULL among the values of an IN: the filter is not sent, and the scan prunes on the values
 query I
-SELECT list(id ORDER BY id) FROM my_datalake.default.gpf_cov_i WHERE n IN (-70000, 0, NULL);
+SELECT list(id ORDER BY id) FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_i WHERE n IN (-70000, 0, NULL);
 ----
 [1, 2]
 
 statement ok
-DROP TABLE my_datalake.default.gpf_cov_i;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_cov_i;
 
 #---------------------------------------------------------------------------
 # literals a string key cannot carry to Glue
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_cov_s;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_cov_s;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_cov_s (id INTEGER, k VARCHAR) PARTITIONED BY (k);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_cov_s (id INTEGER, k VARCHAR) PARTITIONED BY (k);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_cov_s VALUES (1, 'plain'), (2, 'back\slash'), (3, 'café'), (4, 'zed');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_cov_s VALUES (1, 'plain'), (2, 'back\slash'), (3, 'café'), (4, 'zed');
 
 # a backslash: not sent, the scan prunes
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_s WHERE k = 'back\slash';
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_s WHERE k = 'back\slash';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/4.*
 
 # non-ASCII is fine for equality, but not for a range
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_s WHERE k = 'café';
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_s WHERE k = 'café';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_cov_s WHERE k > 'café';
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_s WHERE k > 'café';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/4.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_cov_s WHERE k > 'd' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_s WHERE k > 'd' ORDER BY id;
 ----
 1
 4
 
 statement ok
-DROP TABLE my_datalake.default.gpf_cov_s;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_cov_s;
 
 #---------------------------------------------------------------------------
 # an integer key with a NULL partition
@@ -570,37 +572,37 @@ DROP TABLE my_datalake.default.gpf_cov_s;
 # answers these filters and leaves the NULL partition out, while moto refuses them, so against
 # moto every partition is fetched and pruned by the scan
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_cov_n;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_cov_n;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_cov_n (id INTEGER, n INTEGER) PARTITIONED BY (n);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_cov_n (id INTEGER, n INTEGER) PARTITIONED BY (n);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_cov_n VALUES (1, 1), (2, 2), (3, NULL);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_cov_n VALUES (1, 1), (2, 2), (3, NULL);
 
 query I
-SELECT id FROM my_datalake.default.gpf_cov_n WHERE n = 2;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_n WHERE n = 2;
 ----
 2
 
 query I
-SELECT id FROM my_datalake.default.gpf_cov_n WHERE n <> 1 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_n WHERE n <> 1 ORDER BY id;
 ----
 2
 
 query I
-SELECT id FROM my_datalake.default.gpf_cov_n WHERE n >= 1 ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_n WHERE n >= 1 ORDER BY id;
 ----
 1
 2
 
 query I
-SELECT id FROM my_datalake.default.gpf_cov_n WHERE n IS NULL;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_cov_n WHERE n IS NULL;
 ----
 3
 
 statement ok
-DROP TABLE my_datalake.default.gpf_cov_n;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_cov_n;
 
 #---------------------------------------------------------------------------
 # IS NULL and IS NOT NULL are not sent: Glue's own IS NULL operator answers with no
@@ -608,75 +610,75 @@ DROP TABLE my_datalake.default.gpf_cov_n;
 # NULL partition is refused on a key that is not a string
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_nulls;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_nulls;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_nulls (id INTEGER, k VARCHAR) PARTITIONED BY (k);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_nulls (id INTEGER, k VARCHAR) PARTITIONED BY (k);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_nulls VALUES (1, 'a'), (2, 'b'), (3, NULL);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_nulls VALUES (1, 'a'), (2, 'b'), (3, NULL);
 
 query I
-SELECT id FROM my_datalake.default.gpf_nulls WHERE k IS NULL;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_nulls WHERE k IS NULL;
 ----
 3
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_nulls WHERE k IS NULL;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_nulls WHERE k IS NULL;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/3.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_nulls WHERE k IS NOT NULL ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_nulls WHERE k IS NOT NULL ORDER BY id;
 ----
 1
 2
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_nulls WHERE k IS NOT NULL;
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_nulls WHERE k IS NOT NULL;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/3.*
 
 # <> also returns the NULL partition, which the scan then prunes: NULL <> 'a' is not true
 query I
-SELECT id FROM my_datalake.default.gpf_nulls WHERE k <> 'a' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_nulls WHERE k <> 'a' ORDER BY id;
 ----
 2
 
 statement ok
-DROP TABLE my_datalake.default.gpf_nulls;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_nulls;
 
 #---------------------------------------------------------------------------
 # a DATE key: Glue reads a partition value as a date and compares it, so the filter
 # is sent, as long as the literal is one Glue reads as a date too
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_dates;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_dates;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_dates (id INTEGER, d DATE) PARTITIONED BY (d);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_dates (id INTEGER, d DATE) PARTITIONED BY (d);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_dates VALUES (1, DATE '2024-01-09'), (2, DATE '2024-01-10'), (3, DATE '2024-02-01');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_dates VALUES (1, DATE '2024-01-09'), (2, DATE '2024-01-10'), (3, DATE '2024-02-01');
 
 query I
-SELECT id FROM my_datalake.default.gpf_dates WHERE d > DATE '2024-01-09' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d > DATE '2024-01-09' ORDER BY id;
 ----
 2
 3
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d > DATE '2024-01-09';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d > DATE '2024-01-09';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_dates WHERE d BETWEEN DATE '2024-01-10' AND DATE '2024-01-31' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d BETWEEN DATE '2024-01-10' AND DATE '2024-01-31' ORDER BY id;
 ----
 2
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d BETWEEN DATE '2024-01-10' AND DATE '2024-01-31';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d BETWEEN DATE '2024-01-10' AND DATE '2024-01-31';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
@@ -684,23 +686,23 @@ physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 # fetched and the scan filters on the values: a BC date, and a year of more
 # than four digits. Every other date DuckDB writes is ten characters and goes
 query I
-SELECT count(*) FROM my_datalake.default.gpf_dates WHERE d < DATE '0100-01-01 (BC)';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d < DATE '0100-01-01 (BC)';
 ----
 0
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d < DATE '0100-01-01 (BC)';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d < DATE '0100-01-01 (BC)';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/3.*
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d > DATE '10000-01-01';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d > DATE '10000-01-01';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/3.*
 
 # a year below 1000 is written with leading zeros, so it is ten characters and goes
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d = DATE '0024-03-07';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d = DATE '0024-03-07';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/0.*
 
@@ -708,42 +710,42 @@ physical_plan	<REGEX>:.*Scanning Files: 0/0.*
 # one: the ten days the switch skipped are rolled forward by Glue, so a literal from
 # 1582-10-05 up to as far as the roll reaches is not sent
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d < DATE '1582-10-04';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d < DATE '1582-10-04';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/0.*
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d < DATE '1582-10-05';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d < DATE '1582-10-05';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/3.*
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d < DATE '1582-10-24';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d < DATE '1582-10-24';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/3.*
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d < DATE '1582-10-25';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d < DATE '1582-10-25';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/0.*
 
 # the partition value need not be written the way the literal is: Glue reads both as
 # dates and compares those, so a padded literal matches a value stored without padding
 statement ok
-CALL glue_add_partition('my_datalake.default.gpf_dates', {d: '2024-3-3'});
+CALL glue_add_partition('my_datalake.{GLUE_TEST_DB}.gpf_dates', {d: '2024-3-3'});
 
 query I
-SELECT d FROM glue_partitions('my_datalake.default.gpf_dates') WHERE d = DATE '2024-03-03';
+SELECT d FROM glue_partitions('my_datalake.{GLUE_TEST_DB}.gpf_dates') WHERE d = DATE '2024-03-03';
 ----
 2024-03-03
 
 query II
-EXPLAIN SELECT * FROM my_datalake.default.gpf_dates WHERE d = DATE '2024-03-03';
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.gpf_dates WHERE d = DATE '2024-03-03';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 statement ok
-DROP TABLE my_datalake.default.gpf_dates;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_dates;
 
 #---------------------------------------------------------------------------
 # the filters sent have to fit the 2048 characters Glue accepts: the longest are
@@ -751,63 +753,63 @@ DROP TABLE my_datalake.default.gpf_dates;
 #---------------------------------------------------------------------------
 # on its own the filter on dt goes
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01';
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-01';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 # an IN of values that cannot be written as a range is longer than the limit on its
 # own, so it is left out while the filter on dt is still sent: 2 partitions come back
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_orders WHERE dt = '2024-01-01' AND n IN (100000, 100002, 100004, 100006, 100008, 100010, 100012, 100014, 100016, 100018, 100020, 100022, 100024, 100026, 100028, 100030, 100032, 100034, 100036, 100038, 100040, 100042, 100044, 100046, 100048, 100050, 100052, 100054, 100056, 100058, 100060, 100062, 100064, 100066, 100068, 100070, 100072, 100074, 100076, 100078, 100080, 100082, 100084, 100086, 100088, 100090, 100092, 100094, 100096, 100098, 100100, 100102, 100104, 100106, 100108, 100110, 100112, 100114, 100116, 100118, 100120, 100122, 100124, 100126, 100128, 100130, 100132, 100134, 100136, 100138, 100140, 100142, 100144, 100146, 100148, 100150, 100152, 100154, 100156, 100158, 100160, 100162, 100164, 100166, 100168, 100170, 100172, 100174, 100176, 100178, 100180, 100182, 100184, 100186, 100188, 100190, 100192, 100194, 100196, 100198, 100200, 100202, 100204, 100206, 100208, 100210, 100212, 100214, 100216, 100218, 100220, 100222, 100224, 100226, 100228, 100230, 100232, 100234, 100236, 100238, 100240, 100242, 100244, 100246, 100248, 100250, 100252, 100254, 100256, 100258, 100260, 100262, 100264, 100266, 100268, 100270, 100272, 100274, 100276, 100278, 100280, 100282, 100284, 100286, 100288, 100290, 100292, 100294, 100296, 100298, 100300, 100302, 100304, 100306, 100308, 100310, 100312, 100314, 100316, 100318, 100320, 100322, 100324, 100326, 100328, 100330, 100332, 100334, 100336, 100338, 100340, 100342, 100344, 100346, 100348, 100350, 100352, 100354, 100356, 100358, 100360, 100362, 100364, 100366, 100368, 100370, 100372, 100374, 100376, 100378, 100380, 100382, 100384, 100386, 100388, 100390, 100392, 100394, 100396, 100398, 100400, 100402, 100404, 100406, 100408, 100410, 100412, 100414, 100416, 100418, 100420, 100422, 100424, 100426, 100428, 100430, 100432, 100434, 100436, 100438, 100440, 100442, 100444, 100446, 100448, 100450, 100452, 100454, 100456, 100458, 100460, 100462, 100464, 100466, 100468, 100470, 100472, 100474, 100476, 100478, 100480, 100482, 100484, 100486, 100488, 100490, 100492, 100494, 100496, 100498, 100500, 100502, 100504, 100506, 100508, 100510, 100512, 100514, 100516, 100518, 100520, 100522, 100524, 100526, 100528, 100530, 100532, 100534, 100536, 100538, 100540, 100542, 100544, 100546, 100548, 100550, 100552, 100554, 100556, 100558, 100560, 100562, 100564, 100566, 100568, 100570, 100572, 100574, 100576, 100578, 100580, 100582, 100584, 100586, 100588, 100590, 100592, 100594, 100596, 100598);
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_orders WHERE dt = '2024-01-01' AND n IN (100000, 100002, 100004, 100006, 100008, 100010, 100012, 100014, 100016, 100018, 100020, 100022, 100024, 100026, 100028, 100030, 100032, 100034, 100036, 100038, 100040, 100042, 100044, 100046, 100048, 100050, 100052, 100054, 100056, 100058, 100060, 100062, 100064, 100066, 100068, 100070, 100072, 100074, 100076, 100078, 100080, 100082, 100084, 100086, 100088, 100090, 100092, 100094, 100096, 100098, 100100, 100102, 100104, 100106, 100108, 100110, 100112, 100114, 100116, 100118, 100120, 100122, 100124, 100126, 100128, 100130, 100132, 100134, 100136, 100138, 100140, 100142, 100144, 100146, 100148, 100150, 100152, 100154, 100156, 100158, 100160, 100162, 100164, 100166, 100168, 100170, 100172, 100174, 100176, 100178, 100180, 100182, 100184, 100186, 100188, 100190, 100192, 100194, 100196, 100198, 100200, 100202, 100204, 100206, 100208, 100210, 100212, 100214, 100216, 100218, 100220, 100222, 100224, 100226, 100228, 100230, 100232, 100234, 100236, 100238, 100240, 100242, 100244, 100246, 100248, 100250, 100252, 100254, 100256, 100258, 100260, 100262, 100264, 100266, 100268, 100270, 100272, 100274, 100276, 100278, 100280, 100282, 100284, 100286, 100288, 100290, 100292, 100294, 100296, 100298, 100300, 100302, 100304, 100306, 100308, 100310, 100312, 100314, 100316, 100318, 100320, 100322, 100324, 100326, 100328, 100330, 100332, 100334, 100336, 100338, 100340, 100342, 100344, 100346, 100348, 100350, 100352, 100354, 100356, 100358, 100360, 100362, 100364, 100366, 100368, 100370, 100372, 100374, 100376, 100378, 100380, 100382, 100384, 100386, 100388, 100390, 100392, 100394, 100396, 100398, 100400, 100402, 100404, 100406, 100408, 100410, 100412, 100414, 100416, 100418, 100420, 100422, 100424, 100426, 100428, 100430, 100432, 100434, 100436, 100438, 100440, 100442, 100444, 100446, 100448, 100450, 100452, 100454, 100456, 100458, 100460, 100462, 100464, 100466, 100468, 100470, 100472, 100474, 100476, 100478, 100480, 100482, 100484, 100486, 100488, 100490, 100492, 100494, 100496, 100498, 100500, 100502, 100504, 100506, 100508, 100510, 100512, 100514, 100516, 100518, 100520, 100522, 100524, 100526, 100528, 100530, 100532, 100534, 100536, 100538, 100540, 100542, 100544, 100546, 100548, 100550, 100552, 100554, 100556, 100558, 100560, 100562, 100564, 100566, 100568, 100570, 100572, 100574, 100576, 100578, 100580, 100582, 100584, 100586, 100588, 100590, 100592, 100594, 100596, 100598);
 ----
 physical_plan	<REGEX>:.*Scanning Files: 0/2.*
 
 statement ok
-DROP TABLE my_datalake.default.gpf_orders;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_orders;
 
 #---------------------------------------------------------------------------
 # a filter on "$path" is applied to the files of the partitions Glue returned,
 # and the scan still renders as a reader call over those files alone
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_path;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_path;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_path (id INTEGER, dt VARCHAR, n INTEGER) PARTITIONED BY (dt, n);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_path (id INTEGER, dt VARCHAR, n INTEGER) PARTITIONED BY (dt, n);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_path VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 1), (4, 'b', 2);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_path VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 1), (4, 'b', 2);
 
 # the filter on dt goes to Glue, the one on "$path" is kept for the listed files
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%';
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%';
 ----
 physical_plan	<REGEX>:.*File Filters: dt = 'a'.*
 
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%';
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%';
 ----
 physical_plan	<REGEX>:.*Scanning Files: 2/2.*
 
 query I
-SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%' ORDER BY id;
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_path WHERE dt = 'a' AND "$path" LIKE '%n=1%' ORDER BY id;
 ----
 1
 
 # EXPLAIN (SQL) renders the scan as a reader call over the files of the partitions it reads, which
 # holds whether Glue filtered the list or the scan pruned it. The 2/2 above is what says Glue did
 query II
-EXPLAIN (SQL) SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a';
+EXPLAIN (SQL) SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_path WHERE dt = 'a';
 ----
 sql	<REGEX>:.*read_parquet.*
 
 query II
-EXPLAIN (SQL) SELECT id FROM my_datalake.default.gpf_path WHERE dt = 'a';
+EXPLAIN (SQL) SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_path WHERE dt = 'a';
 ----
 sql	<!REGEX>:.*dt=b.*
 
 statement ok
-DROP TABLE my_datalake.default.gpf_path;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_path;
 
 #---------------------------------------------------------------------------
 # a copy of the scan, made after the filters were pushed down: the window self
@@ -815,13 +817,13 @@ DROP TABLE my_datalake.default.gpf_path;
 # Glue filtered rather than fetch them again
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_plan_copy;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_plan_copy;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_plan_copy (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_plan_copy (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_plan_copy VALUES (1, 'a'), (2, 'a'), (3, 'b'), (4, 'c'), (5, 'd');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_plan_copy VALUES (1, 'a'), (2, 'a'), (3, 'b'), (4, 'c'), (5, 'd');
 
 foreach pushdown false true
 
@@ -830,17 +832,17 @@ SET glue_partition_filter_pushdown = {pushdown};
 
 # the rewrite reads the table through a copy of the scan: a Hash Group By joined back, no Window
 query II
-EXPLAIN SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.default.gpf_plan_copy WHERE dt = 'a';
+EXPLAIN SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'a';
 ----
 physical_plan	<REGEX>:.*Hash Group By.*
 
 query II
-EXPLAIN SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.default.gpf_plan_copy WHERE dt = 'a';
+EXPLAIN SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'a';
 ----
 physical_plan	<!REGEX>:.*Window.*
 
 query II
-SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.default.gpf_plan_copy WHERE dt = 'a' ORDER BY id;
+SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'a' ORDER BY id;
 ----
 1	2
 2	2
@@ -853,9 +855,9 @@ SELECT id, count(*) OVER (PARTITION BY dt) FROM my_datalake.default.gpf_plan_cop
 # a copy made after the filters were pushed down, beside a scan of the same table filtered differently
 query II
 SELECT id, c FROM (
-    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_plan_copy
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy
     WHERE dt IN ('a', 'b', 'c')
-    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'd'
 ) ORDER BY id;
 ----
 1	2
@@ -867,8 +869,8 @@ SELECT id, c FROM (
 # two scans of the table with different filters, neither of them a copy
 query I
 SELECT id FROM (
-    SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
-    UNION ALL SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+    SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'd'
 ) ORDER BY id;
 ----
 1
@@ -879,7 +881,7 @@ SELECT id FROM (
 
 # one CTE read twice, filtered differently on each side
 query I
-WITH plan_copy AS (SELECT id, dt FROM my_datalake.default.gpf_plan_copy)
+WITH plan_copy AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy)
 SELECT id FROM (
     SELECT id FROM plan_copy WHERE dt IN ('a', 'b', 'c') UNION ALL SELECT id FROM plan_copy WHERE dt = 'd'
 ) ORDER BY id;
@@ -896,52 +898,52 @@ endloop
 # and one for the equality, never the same list twice
 query II
 EXPLAIN SELECT id, c FROM (
-    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_plan_copy
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy
     WHERE dt IN ('a', 'b', 'c')
-    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'd'
 );
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/3.*
 
 query II
 EXPLAIN SELECT id, c FROM (
-    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_plan_copy
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy
     WHERE dt IN ('a', 'b', 'c')
-    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'd'
 );
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 query II
 EXPLAIN SELECT id FROM (
-    SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
-    UNION ALL SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+    SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'd'
 );
 ----
 physical_plan	<REGEX>:.*Scanning Files: 3/3.*
 
 query II
 EXPLAIN SELECT id FROM (
-    SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
-    UNION ALL SELECT id FROM my_datalake.default.gpf_plan_copy WHERE dt = 'd'
+    SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt IN ('a', 'b', 'c')
+    UNION ALL SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_plan_copy WHERE dt = 'd'
 );
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/1.*
 
 statement ok
-DROP TABLE my_datalake.default.gpf_plan_copy;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_plan_copy;
 
 # the rest counts GetPartitions requests as moto answers them, one per fetch; AWS adds segments and an empty last page
 require-env GLUE_TEST_CONFIG local
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_counts;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_counts;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_counts (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_counts (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_counts VALUES
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_counts VALUES
     (1, '2024-01-01'), (2, '2024-01-01'), (3, '2024-01-02'), (4, '2024-01-02'), (5, '2024-01-03'), (6, '2024-01-03');
 
 #---------------------------------------------------------------------------
@@ -958,7 +960,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 statement ok
-DESCRIBE my_datalake.default.gpf_counts;
+DESCRIBE my_datalake.{GLUE_TEST_DB}.gpf_counts;
 
 query I
 SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-target'] = 'AWSGlue.GetPartitions';
@@ -967,7 +969,7 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-tar
 
 # a scan that filters fetches once
 statement ok
-SELECT count(*) FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-01';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts WHERE dt = '2024-01-01';
 
 query I
 SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-target'] = 'AWSGlue.GetPartitions';
@@ -979,7 +981,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts a, my_datalake.default.gpf_counts b
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts a, my_datalake.{GLUE_TEST_DB}.gpf_counts b
 WHERE a.dt = '2024-01-01' AND b.dt = '2024-01-02';
 ----
 4
@@ -993,7 +995,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts a, my_datalake.default.gpf_counts b
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts a, my_datalake.{GLUE_TEST_DB}.gpf_counts b
 WHERE a.dt = '2024-01-01' AND b.dt = '2024-01-01';
 ----
 4
@@ -1010,8 +1012,8 @@ CALL truncate_duckdb_logs();
 
 query II
 SELECT id, c FROM (
-    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-01'
-    UNION ALL SELECT id, 0 AS c FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-03'
+    SELECT id, count(*) OVER (PARTITION BY dt) AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_counts WHERE dt = '2024-01-01'
+    UNION ALL SELECT id, 0 AS c FROM my_datalake.{GLUE_TEST_DB}.gpf_counts WHERE dt = '2024-01-03'
 ) ORDER BY id;
 ----
 1	2
@@ -1034,7 +1036,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts a, my_datalake.default.gpf_counts b
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts a, my_datalake.{GLUE_TEST_DB}.gpf_counts b
 WHERE a.dt IN ('2024-01-01', '2024-01-02') AND b.dt IN ('2024-01-02', '2024-01-01');
 ----
 16
@@ -1049,7 +1051,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts a, my_datalake.default.gpf_counts b
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts a, my_datalake.{GLUE_TEST_DB}.gpf_counts b
 WHERE (a.dt = '2024-01-01' OR a.dt = '2024-01-02') AND b.dt IN ('2024-01-01', '2024-01-02');
 ----
 16
@@ -1064,7 +1066,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts a, my_datalake.default.gpf_counts b
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts a, my_datalake.{GLUE_TEST_DB}.gpf_counts b
 WHERE a.dt IN ('2024-01-01', '2024-01-01', '2024-01-02') AND b.dt IN ('2024-01-01', '2024-01-02');
 ----
 16
@@ -1079,7 +1081,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts a, my_datalake.default.gpf_counts b
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts a, my_datalake.{GLUE_TEST_DB}.gpf_counts b
 WHERE a.dt BETWEEN '2024-01-01' AND '2024-01-02' AND b.dt >= '2024-01-01' AND b.dt <= '2024-01-02';
 ----
 16
@@ -1095,16 +1097,16 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-tar
 # different partition in the list another filter returned
 #---------------------------------------------------------------------------
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.gpf_skew;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.gpf_skew;
 
 statement ok
-CREATE TABLE my_datalake.default.gpf_skew (id INTEGER, pad VARCHAR, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.gpf_skew (id INTEGER, pad VARCHAR, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_skew SELECT range, md5(range::VARCHAR), 'big' FROM range(4000);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_skew SELECT range, md5(range::VARCHAR), 'big' FROM range(4000);
 
 statement ok
-INSERT INTO my_datalake.default.gpf_skew VALUES (1, 'y', 'small');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.gpf_skew VALUES (1, 'y', 'small');
 
 # the footers of the files read would answer exactly, leaving the sample unused
 statement ok
@@ -1112,8 +1114,8 @@ SET hive_footer_statistics_max_files = 0;
 
 # each scan is estimated from the partition it reads, not from the one the other scan measured
 query II
-EXPLAIN SELECT id FROM my_datalake.default.gpf_skew WHERE dt = 'big'
-UNION ALL SELECT id FROM my_datalake.default.gpf_skew WHERE dt = 'small';
+EXPLAIN SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_skew WHERE dt = 'big'
+UNION ALL SELECT id FROM my_datalake.{GLUE_TEST_DB}.gpf_skew WHERE dt = 'small';
 ----
 physical_plan	<REGEX>:.*~4,000 rows.*~1 row.*
 
@@ -1121,7 +1123,7 @@ statement ok
 RESET hive_footer_statistics_max_files;
 
 statement ok
-DROP TABLE my_datalake.default.gpf_skew;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_skew;
 
 
 # partitions the connection cached already are used as they are, without asking Glue again
@@ -1129,7 +1131,7 @@ statement ok
 SET glue_metadata_cache_scope = 'connection';
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts;
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts;
 ----
 6
 
@@ -1137,7 +1139,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.gpf_counts WHERE dt = '2024-01-02';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.gpf_counts WHERE dt = '2024-01-02';
 ----
 2
 
@@ -1150,7 +1152,7 @@ statement ok
 RESET glue_metadata_cache_scope;
 
 statement ok
-DROP TABLE my_datalake.default.gpf_counts;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.gpf_counts;
 
 #---------------------------------------------------------------------------
 # Glue refusing the expression: the scan fetches every partition and applies the filter to their values
@@ -1159,13 +1161,13 @@ DROP TABLE my_datalake.default.gpf_counts;
 require-env GLUE_FAULT_ENDPOINT
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.fault_refused_expression_gpf;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.fault_refused_expression_gpf;
 
 statement ok
-CREATE TABLE my_datalake.default.fault_refused_expression_gpf (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.fault_refused_expression_gpf (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.fault_refused_expression_gpf VALUES (1, 'a'), (2, 'b'), (3, NULL);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.fault_refused_expression_gpf VALUES (1, 'a'), (2, 'b'), (3, NULL);
 
 statement ok
 attach '{GLUE_CATALOG_ID}' as gpf_fault (TYPE glue, ENDPOINT '{GLUE_FAULT_ENDPOINT}');
@@ -1174,7 +1176,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT id FROM gpf_fault.default.fault_refused_expression_gpf WHERE dt = 'b';
+SELECT id FROM gpf_fault.{GLUE_TEST_DB}.fault_refused_expression_gpf WHERE dt = 'b';
 ----
 2
 
@@ -1189,7 +1191,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM gpf_fault.default.fault_refused_expression_gpf a, gpf_fault.default.fault_refused_expression_gpf b
+SELECT count(*) FROM gpf_fault.{GLUE_TEST_DB}.fault_refused_expression_gpf a, gpf_fault.{GLUE_TEST_DB}.fault_refused_expression_gpf b
 WHERE a.dt = 'b' AND b.dt = 'b';
 ----
 1
@@ -1204,7 +1206,7 @@ statement ok
 SET glue_get_partitions_segments = 4;
 
 query I
-SELECT id FROM gpf_fault.default.fault_refused_expression_gpf WHERE dt = 'b';
+SELECT id FROM gpf_fault.{GLUE_TEST_DB}.fault_refused_expression_gpf WHERE dt = 'b';
 ----
 2
 
@@ -1214,24 +1216,24 @@ RESET glue_get_partitions_segments;
 # EXPLAIN does not report a refused expression's filters as the ones that pruned partitions. The table holds only
 # the partition the filter keeps, so the scan's own pruning has nothing to report either and the line is left out
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.fault_refused_expression_one;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.fault_refused_expression_one;
 
 statement ok
-CREATE TABLE my_datalake.default.fault_refused_expression_one (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.fault_refused_expression_one (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.fault_refused_expression_one VALUES (1, 'b'), (2, 'b');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.fault_refused_expression_one VALUES (1, 'b'), (2, 'b');
 
 query II
-EXPLAIN SELECT id FROM gpf_fault.default.fault_refused_expression_one WHERE dt = 'b';
+EXPLAIN SELECT id FROM gpf_fault.{GLUE_TEST_DB}.fault_refused_expression_one WHERE dt = 'b';
 ----
 physical_plan	<!REGEX>:.*File Filters.*
 
 statement ok
-DROP TABLE my_datalake.default.fault_refused_expression_one;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.fault_refused_expression_one;
 
 statement ok
 DETACH gpf_fault;
 
 statement ok
-DROP TABLE my_datalake.default.fault_refused_expression_gpf;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.fault_refused_expression_gpf;

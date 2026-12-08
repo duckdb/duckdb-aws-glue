@@ -8,6 +8,8 @@ require glue
 
 require-env GLUE_CATALOG_ID
 
+require-env GLUE_TEST_DB
+
 statement ok
 attach '{GLUE_CATALOG_ID}' as my_datalake (
     TYPE glue,
@@ -21,22 +23,22 @@ SET glue_partition_filter_pushdown = 'lazy';
 <REGEX>:.*Could not convert string 'lazy' to BOOL.*
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.pps_s;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pps_s;
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.pps_b;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pps_b;
 
 statement ok
-CREATE TABLE my_datalake.default.pps_s (id INTEGER, amount INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pps_s (id INTEGER, amount INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.pps_s VALUES (1, 10, 'd1'), (2, 20, 'd1'), (1, 30, 'd2'), (3, 40, 'd2'), (2, 50, 'd3'), (4, 60, 'd3');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pps_s VALUES (1, 10, 'd1'), (2, 20, 'd1'), (1, 30, 'd2'), (3, 40, 'd2'), (2, 50, 'd3'), (4, 60, 'd3');
 
 statement ok
-CREATE TABLE my_datalake.default.pps_b (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pps_b (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.pps_b VALUES (1, 'd1'), (2, 'd2');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pps_b VALUES (1, 'd1'), (2, 'd2');
 
 statement ok
 CALL enable_logging('GlueScan', storage := 'memory');
@@ -48,7 +50,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
 ----
 4
 
@@ -64,7 +66,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
 ----
 4
 
@@ -81,7 +83,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
 ----
 4
 
@@ -100,7 +102,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
 ----
 4
 
@@ -117,7 +119,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
 ----
 4
 
@@ -133,7 +135,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s JOIN my_datalake.default.pps_b USING (id);
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
 ----
 4
 
@@ -150,7 +152,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s WHERE dt = 'd1';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd1';
 ----
 2
 
@@ -169,16 +171,16 @@ SET glue_partition_filter_pushdown = {pushdown};
 
 # an uncorrelated subquery: its average is over every partition, not only the outer scan's
 query II
-SELECT id, amount FROM my_datalake.default.pps_s
-WHERE dt = 'd3' AND amount > (SELECT avg(amount) FROM my_datalake.default.pps_s) ORDER BY ALL;
+SELECT id, amount FROM my_datalake.{GLUE_TEST_DB}.pps_s
+WHERE dt = 'd3' AND amount > (SELECT avg(amount) FROM my_datalake.{GLUE_TEST_DB}.pps_s) ORDER BY ALL;
 ----
 2	50
 4	60
 
 query II
 SELECT dt, count(*) FROM (
-    SELECT * FROM my_datalake.default.pps_s WHERE dt = 'd1'
-    UNION ALL SELECT * FROM my_datalake.default.pps_s WHERE dt = 'd3')
+    SELECT * FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd1'
+    UNION ALL SELECT * FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd3')
 GROUP BY dt ORDER BY dt;
 ----
 d1	2
@@ -186,27 +188,27 @@ d3	2
 
 # a correlated NOT EXISTS: the inner scan filters on other partitions than the outer one
 query I
-SELECT o.id FROM my_datalake.default.pps_s o
-WHERE o.dt = 'd3' AND NOT EXISTS (SELECT 1 FROM my_datalake.default.pps_s i WHERE i.id = o.id AND i.dt < o.dt)
+SELECT o.id FROM my_datalake.{GLUE_TEST_DB}.pps_s o
+WHERE o.dt = 'd3' AND NOT EXISTS (SELECT 1 FROM my_datalake.{GLUE_TEST_DB}.pps_s i WHERE i.id = o.id AND i.dt < o.dt)
 ORDER BY ALL;
 ----
 4
 
 query I
-SELECT count(*) FROM my_datalake.default.pps_s a JOIN my_datalake.default.pps_s b USING (id) WHERE a.dt = 'd2';
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s a JOIN my_datalake.{GLUE_TEST_DB}.pps_s b USING (id) WHERE a.dt = 'd2';
 ----
 3
 
 # a materialized CTE, scanned once, each use filtering a different partition
 query II
-WITH c AS MATERIALIZED (SELECT * FROM my_datalake.default.pps_s)
+WITH c AS MATERIALIZED (SELECT * FROM my_datalake.{GLUE_TEST_DB}.pps_s)
 SELECT (SELECT sum(amount) FROM c WHERE dt = 'd1'), (SELECT sum(amount) FROM c WHERE dt = 'd3');
 ----
 30	110
 
 # a CTE read twice below a LIMIT, which the planner inlines into two scans
 query III
-WITH c AS (SELECT id, amount, dt FROM my_datalake.default.pps_s WHERE dt = 'd2')
+WITH c AS (SELECT id, amount, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd2')
 SELECT * FROM (SELECT * FROM c UNION ALL SELECT * FROM c LIMIT 10) ORDER BY ALL;
 ----
 1	30	d2
@@ -219,7 +221,7 @@ SELECT * FROM (SELECT * FROM c UNION ALL SELECT * FROM c LIMIT 10) ORDER BY ALL;
 # scan, and the partitions it holds are set once, so a copy that decided them first would decide them
 # for the other: the second scan would come back short and nothing downstream could tell
 query II
-WITH c AS (SELECT id, dt FROM my_datalake.default.pps_s)
+WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
 SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
 ----
 1	d1
@@ -229,7 +231,7 @@ SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE d
 
 # one copy filtered, the other reading every partition
 query I
-WITH c AS (SELECT id, dt FROM my_datalake.default.pps_s)
+WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
 SELECT count(*) FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c LIMIT 100);
 ----
 8
@@ -249,14 +251,14 @@ SET glue_partition_filter_pushdown = true;
 
 # two scans, each with its own filter
 query II
-EXPLAIN WITH c AS (SELECT id, dt FROM my_datalake.default.pps_s)
+EXPLAIN WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
 SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
 ----
 physical_plan	<REGEX>:.*File Filters: dt = 'd1'.*File Filters: dt = 'd3'.*
 
 # every partition Glue holds reaches both of them
 query II
-EXPLAIN WITH c AS (SELECT id, dt FROM my_datalake.default.pps_s)
+EXPLAIN WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
 SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
 ----
 physical_plan	<REGEX>:.*Scanning Files: 1/3.*Scanning Files: 1/3.*
@@ -280,7 +282,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT dt, count(*) FROM my_datalake.default.pps_s WHERE dt = 'd2' GROUP BY dt;
+SELECT dt, count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd2' GROUP BY dt;
 ----
 d2	2
 
@@ -298,7 +300,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT dt, count(*) FROM my_datalake.default.pps_s WHERE dt = 'd2' GROUP BY dt;
+SELECT dt, count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd2' GROUP BY dt;
 ----
 d2	2
 
@@ -317,7 +319,7 @@ RESET hive_partition_listing_threshold;
 # an IN of one literal, which the optimizer rewrites to a comparison
 #---------------------------------------------------------------------------
 query I
-SELECT count(*) FROM my_datalake.default.pps_s WHERE dt IN ('d2');
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt IN ('d2');
 ----
 2
 
@@ -325,10 +327,10 @@ statement ok
 RESET glue_partition_filter_pushdown;
 
 statement ok
-DROP TABLE my_datalake.default.pps_s;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pps_s;
 
 statement ok
-DROP TABLE my_datalake.default.pps_b;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pps_b;
 
 #---------------------------------------------------------------------------
 # how many times Glue is asked for the partitions of an inlined CTE whose two
@@ -339,10 +341,10 @@ DROP TABLE my_datalake.default.pps_b;
 require-env GLUE_TEST_CONFIG local
 
 statement ok
-CREATE TABLE my_datalake.default.pps_cte (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pps_cte (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
 statement ok
-INSERT INTO my_datalake.default.pps_cte VALUES (1, 'd1'), (2, 'd1'), (3, 'd2'), (4, 'd3'), (5, 'd3');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pps_cte VALUES (1, 'd1'), (2, 'd1'), (3, 'd2'), (4, 'd3'), (5, 'd3');
 
 statement ok
 SET glue_partition_filter_pushdown = true;
@@ -358,7 +360,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-WITH c AS (SELECT id, dt FROM my_datalake.default.pps_cte)
+WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_cte)
 SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
 ----
 1	d1
@@ -375,4 +377,4 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-tar
 1
 
 statement ok
-DROP TABLE my_datalake.default.pps_cte;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pps_cte;
