@@ -1,0 +1,288 @@
+# name: test/sql/hive/hive_scan/scan_partitioned/test_limit_bound_scan.test
+# description: A scan that only a constant LIMIT and projections read is planned without an estimate, so planning it
+#              loads no partitions and lists nothing; any other plan is estimated as before. moto ignores the Segment
+#              of GetPartitions, so a partition load is one request here.
+# group: [scan_partitioned]
+
+require httpfs
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+require-env GLUE_TEST_DB
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}',
+    DEFAULT_SCHEMA '{GLUE_TEST_DB}'
+);
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.lb_events;
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.lb_events (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.lb_events SELECT i, 'p' || lpad(i::VARCHAR, 3, '0') FROM range(50) t(i);
+
+statement ok
+SET redact_http_logs = false;
+
+statement ok
+CALL enable_logging(['HTTP', 'GlueScan'], storage := 'memory');
+
+statement ok
+CREATE MACRO lb_requests() AS TABLE SELECT
+    (SELECT count(*) FROM glue_requests() WHERE operation = 'AWSGlue.GetPartitions') AS get_partitions,
+    (SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.url LIKE '%list-type=2%') AS listings,
+    (SELECT count(*) FROM duckdb_logs_parsed('GlueScan') WHERE event = 'sample') AS samples;
+
+# Planning a limit-bound scan asks Glue and S3 for nothing
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+0	0	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT id FROM (SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events) LIMIT 10;
+
+query III
+FROM lb_requests();
+----
+0	0	0
+
+# An OFFSET makes DuckDB's late materialization join the scan to a copy of it: planned as any other scan
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT id FROM (SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events) LIMIT 10 OFFSET 5;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+# Running it loads the partitions when the scan lists its first files, and measures nothing
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# the partition values are those of each file's partition
+query I
+SELECT dt = 'p' || lpad(id::VARCHAR, 3, '0') FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 3;
+----
+true
+true
+true
+
+query III
+FROM lb_requests();
+----
+1	1	0
+
+# Any other plan loads the partitions and estimates the scan as before
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events WHERE dt = 'p001' LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events WHERE id > 3 LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events ORDER BY id LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events a JOIN my_datalake.{GLUE_TEST_DB}.lb_events b USING (id) LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT DISTINCT dt FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT row_number() OVER () FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events USING SAMPLE 1 LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT 10%;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events LIMIT (SELECT 1);
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM (SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events UNION ALL SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events) LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+WITH c AS (SELECT * FROM my_datalake.{GLUE_TEST_DB}.lb_events) SELECT * FROM c LIMIT 1;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+# DuckDB's late materialization (a LIMIT above 50, or an OFFSET) joins the scan to a copy of it by file index and row
+# number: the scan is planned and read as any other. Here GetPartitions returns the partitions in reverse key order,
+# and they hold 1 or 200 rows
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.lb_reversed;
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.lb_reversed (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+loop i 0 30
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.lb_reversed
+SELECT (29 - {i}) * 1000 + r, 'p' || lpad((29 - {i})::VARCHAR, 3, '0')
+FROM range(CASE WHEN {i} % 2 = 0 THEN 200 ELSE 1 END) t(r);
+
+endloop
+
+query II rowsort
+SELECT dt, id FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 5000;
+----
+6030 values hashing to 858835925456b5927ee40e244954e4c5
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT id - id FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 1000;
+
+query III
+FROM lb_requests();
+----
+1	1	1
+
+query I
+SELECT id - id FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 1000;
+----
+1000 values hashing to 2ed57cb9c408b954ec52c7a2da59153d
+
+query I
+SELECT id - id FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 5 OFFSET 2;
+----
+0
+0
+0
+0
+0
+
+statement ok
+PREPARE lb_reversed_preview AS SELECT id - id FROM my_datalake.{GLUE_TEST_DB}.lb_reversed LIMIT 1000;
+
+query I
+EXECUTE lb_reversed_preview;
+----
+1000 values hashing to 2ed57cb9c408b954ec52c7a2da59153d

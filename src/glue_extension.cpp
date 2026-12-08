@@ -13,6 +13,7 @@
 #include "functions/glue_repair_table.hpp"
 #include "execution/glue_written_files.hpp"
 #include "grammar/glue_grammar.hpp"
+#include "planning/hive_limit_bound.hpp"
 #include "planning/stats/hive_stats.hpp"
 #include "api/glue_api.hpp"
 #include "api/glue_http_client.hpp"
@@ -200,6 +201,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	if (!instance.ExtensionIsLoaded("parquet")) {
 		throw MissingExtensionException("The glue extension requires the parquet extension to be loaded!");
 	}
+	OptimizerExtension::Register(config, HiveLimitBoundScans());
 	// ATTACH '<catalog id>' (TYPE GLUE)
 	StorageExtension::Register(config, "glue", make_shared_ptr<GlueStorageExtension>());
 
