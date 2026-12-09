@@ -10,6 +10,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/multi_file/multi_file_function.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
@@ -29,11 +30,13 @@
 #include "duckdb/execution/operator/csv_scanner/csv_reader_options.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -92,21 +95,62 @@ idx_t HiveScanInfo::GetPartitionKeyIndex(const string &name) const {
 	return DConstants::INVALID_INDEX;
 }
 
+bool HiveScanInfo::UsesGluePartitions() const {
+	return !projection && !catalog_name.empty() && !partition_keys.empty();
+}
+
 shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientContext &context) const {
+	if (projection) {
+		DerivePartitions(context, vector<optional_ptr<const PartitionProjection::KeyFilter>>(partition_keys.size()));
+	}
 	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
 	if (!partitions) {
-		if (partition_keys.empty() || catalog_name.empty()) {
-			// unpartitioned, or a hive_scan that was given none
-			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
-		} else {
+		if (UsesGluePartitions()) {
 			GlueScanEvent event(Describe(), scan_id, "partitions");
 			partitions = HiveQueryCache::Get(context)->Partitions().Get(context, *this);
 			event.partitions = partitions->size();
 			event.Finish();
 			DUCKDB_LOG(context, GlueScanLogType, event);
+		} else {
+			// unpartitioned, or a hive_scan that was given none
+			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
 		}
 	}
 	return partitions;
+}
+
+vector<bool>
+HiveScanInfo::DerivePartitions(ClientContext &context,
+                               const vector<optional_ptr<const PartitionProjection::KeyFilter>> &filters) const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	if (partitions) {
+		return {};
+	}
+	// Athena ignores the registered partitions of such a table; the cap bounds what is derived
+	Value max_partitions;
+	idx_t cap = 100000;
+	if (context.TryGetCurrentSetting("glue_projection_max_partitions", max_partitions) && !max_partitions.IsNull()) {
+		cap = max_partitions.GetValue<idx_t>();
+	}
+	auto derived = projection->Derive(context, filters, cap);
+	unfiltered_partitions = derived.unfiltered;
+	partitions = make_shared_ptr<const vector<GluePartitionInfo>>(std::move(derived.partitions));
+	return derived.narrowed;
+}
+
+idx_t HiveScanInfo::UnfilteredPartitions() const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	return unfiltered_partitions;
+}
+
+//! The partitions a projected table's parameters describe, for EXPLAIN and the GlueScan log: nothing when their product
+//! does not fit 64 bits, the saturated value is no count
+static optional_idx ProjectedPartitionCount(const HiveScanInfo &info) {
+	auto count = info.UnfilteredPartitions();
+	if (count == NumericLimits<idx_t>::Maximum()) {
+		return optional_idx();
+	}
+	return optional_idx(count);
 }
 
 bool HiveScanInfo::PartitionsLoaded() const {
@@ -428,17 +472,18 @@ void HiveMultiFileList::PlanListings() const {
 	if (planned) {
 		return;
 	}
-	planned = true;
 	if (scan_info->partition_keys.empty()) {
+		planned = true;
 		listing_jobs.push_back(ListingJob {true, {}});
 		return;
 	}
+	auto partitions = scan_info->Partitions(client_context);
+	auto indexes = PartitionIndexes();
+	planned = true;
 	// the partitions below the table root can be listed together
 	auto root = ComparableLocation(scan_info->root_location);
 	vector<idx_t> below_root;
 	vector<idx_t> elsewhere;
-	auto partitions = scan_info->Partitions(client_context);
-	auto indexes = PartitionIndexes();
 	for (auto partition_index : *indexes) {
 		auto location = ComparableLocation((*partitions)[partition_index].location);
 		// a location with an empty segment below the root ('t//p=x') holds files the root listing leaves out
@@ -464,7 +509,16 @@ void HiveMultiFileList::PlanListings() const {
 			partitions_below_root++;
 		}
 	}
-	auto root_pages = (partitions_below_root + S3_KEYS_PER_LIST_PAGE - 1) / S3_KEYS_PER_LIST_PAGE;
+	if (scan_info->projection && partitions_below_root > 0) {
+		// the derived partitions are only the ones the filters kept; the root holds every projected one, and with an
+		// injected key whatever values were ever written, which no parameter bounds
+		partitions_below_root = scan_info->projection->HasInjectedKey()
+		                            ? NumericLimits<idx_t>::Maximum()
+		                            : MaxValue<idx_t>(partitions_below_root, scan_info->UnfilteredPartitions());
+	}
+	// a ceiling that does not overflow: the unfiltered product saturates at the largest idx_t
+	auto root_pages =
+	    partitions_below_root / S3_KEYS_PER_LIST_PAGE + (partitions_below_root % S3_KEYS_PER_LIST_PAGE != 0 ? 1 : 0);
 	auto partition_rounds = (below_root.size() + listed_together - 1) / listed_together;
 	auto partition_requests = below_root.size();
 	bool list_root;
@@ -488,7 +542,7 @@ void HiveMultiFileList::PlanListings() const {
 		listing_jobs.push_back(ListingJob {false, vector<idx_t>(separately.begin() + start, separately.begin() + end)});
 	}
 	GlueScanEvent event(scan_info->Describe(), scan_info->scan_id, "plan");
-	event.partitions = partitions->size();
+	event.partitions = scan_info->projection ? ProjectedPartitionCount(*scan_info) : optional_idx(partitions->size());
 	event.partitions_read = indexes->size();
 	event.listings = listing_jobs.size();
 	event.detail = listing_jobs.empty() || !listing_jobs[0].root ? "partitions" : "root";
@@ -1020,15 +1074,23 @@ static void HiveScanSerialize(Serializer &serializer, const optional_ptr<const F
 	auto &list = bind_data.file_list->Cast<HiveMultiFileList>();
 	auto &info = list.ScanInfo();
 	serializer.WriteProperty(103, "location", info.root_location);
-	// by value: a copy is built from them or checks the positions below with them. Partitions are loaded lazily; the
-	// optimizer only serializes scans of statements that plan one, which load them anyway (GetFileCount, pruning).
+	// by value: a copy is built from them or checks the positions below with them. A projected scan not yet derived is
+	// written as its projection instead, so a copy made before filter pushdown derives with its own filters; once
+	// derived, the kept partitions are what tells two scans of the table apart (CommonSubplanOptimizer)
+	bool by_projection = info.projection && !info.PartitionsLoaded();
 	vector<vector<string>> partitions;
 	vector<string> locations;
-	auto all = info.Partitions(list.Context());
-	auto indexes = list.PartitionIndexes();
-	for (auto index : *indexes) {
-		partitions.push_back((*all)[index].values);
-		locations.push_back((*all)[index].location);
+	vector<idx_t> partition_indexes;
+	if (!by_projection) {
+		auto all = info.Partitions(list.Context());
+		auto indexes = list.PartitionIndexes();
+		for (auto index : *indexes) {
+			partitions.push_back((*all)[index].values);
+			locations.push_back((*all)[index].location);
+		}
+		if (info.table) {
+			partition_indexes = *indexes;
+		}
 	}
 	serializer.WriteProperty(104, "partitions", partitions);
 	serializer.WriteProperty(105, "partition_locations", locations);
@@ -1047,8 +1109,10 @@ static void HiveScanSerialize(Serializer &serializer, const optional_ptr<const F
 	// a name only: outside the transaction that created the secret, the open fails rather than reading by path
 	serializer.WritePropertyWithDefault<string>(117, "file_secret", info.file_secret);
 	// where the table's partition list holds the partitions written above
-	serializer.WritePropertyWithDefault<vector<idx_t>>(118, "partition_indexes",
-	                                                   info.table ? *indexes : vector<idx_t>());
+	serializer.WritePropertyWithDefault<vector<idx_t>>(118, "partition_indexes", partition_indexes);
+	const unique_ptr<PartitionProjection> none;
+	serializer.WritePropertyWithDefault<unique_ptr<PartitionProjection>>(119, "projection",
+	                                                                     by_projection ? info.projection : none);
 }
 
 //! The Glue table a deserialized scan was bound to, while the catalog holds it as the scan read it: the same location
@@ -1148,29 +1212,38 @@ static unique_ptr<FunctionData> HiveScanDeserialize(Deserializer &deserializer, 
 	auto table_name = deserializer.ReadPropertyWithDefault<string>(116, "table");
 	info->file_secret = deserializer.ReadPropertyWithDefault<string>(117, "file_secret");
 	auto partition_indexes = deserializer.ReadPropertyWithDefault<vector<idx_t>>(118, "partition_indexes");
+	auto projection = deserializer.ReadPropertyWithExplicitDefault<unique_ptr<PartitionProjection>>(
+	    119, "projection", unique_ptr<PartitionProjection>());
 	if (partitions.size() != locations.size()) {
 		throw SerializationException("Hive scan of \"%s\": %d partitions but %d partition locations", info->table_name,
 		                             partitions.size(), locations.size());
 	}
 	RestoreScanTable(context, *info, catalog_name, database_name, table_name);
-	auto table_partitions = FindScanPartitions(context, *info, partition_indexes, partitions, locations);
-	if (!table_partitions && !table_name.empty() && !info->partition_keys.empty()) {
-		// rebuilt partitions would be read like the table; the optimizers that copy plans skip a copy that throws this
-		throw NotImplementedException("The scan of partitioned Hive table '%s.%s' can only be copied in the query that "
-		                              "planned it, where the storage format and columns of its partitions are known",
-		                              database_name, table_name);
-	}
-	if (table_partitions) {
-		info->SetPartitions(table_partitions);
+	shared_ptr<const vector<GluePartitionInfo>> table_partitions;
+	if (projection) {
+		// derived on first use, with the filters this scan receives
+		info->projection = std::move(projection);
 	} else {
-		vector<GluePartitionInfo> partition_infos;
-		for (idx_t i = 0; i < partitions.size(); i++) {
-			GluePartitionInfo partition;
-			partition.values = std::move(partitions[i]);
-			partition.location = std::move(locations[i]);
-			partition_infos.push_back(std::move(partition));
+		table_partitions = FindScanPartitions(context, *info, partition_indexes, partitions, locations);
+		if (!table_partitions && !table_name.empty() && !info->partition_keys.empty()) {
+			// rebuilt partitions would be read like the table; optimizers that copy plans skip a copy that throws this
+			throw NotImplementedException("The scan of partitioned Hive table '%s.%s' can only be copied in the query "
+			                              "that planned it, where the storage format and columns of its partitions "
+			                              "are known",
+			                              database_name, table_name);
 		}
-		info->SetPartitions(std::move(partition_infos));
+		if (table_partitions) {
+			info->SetPartitions(table_partitions);
+		} else {
+			vector<GluePartitionInfo> partition_infos;
+			for (idx_t i = 0; i < partitions.size(); i++) {
+				GluePartitionInfo partition;
+				partition.values = std::move(partitions[i]);
+				partition.location = std::move(locations[i]);
+				partition_infos.push_back(std::move(partition));
+			}
+			info->SetPartitions(std::move(partition_infos));
+		}
 	}
 	unique_ptr<FunctionData> bind_data;
 	function = BoundTableFunction(BindHiveScan(context, info, bind_data));
@@ -1382,7 +1455,7 @@ TableFunction BindHiveScan(ClientContext &context, shared_ptr<HiveScanInfo> scan
 	                                  nullptr, bound_function, empty_ref);
 	HiveScanInfoScope scope(scan_info);
 	bind_data = scan_function.bind(context, bind_input, return_types, names);
-	if (!scan_info->catalog_name.empty() && !scan_info->partition_keys.empty()) {
+	if (scan_info->UsesGluePartitions()) {
 		HiveQueryCache::Get(context)->Partitions().RegisterScan(scan_info);
 	}
 	scan_function.SetName("hive_scan");
@@ -1518,6 +1591,413 @@ static unique_ptr<MultiFileList> FileListWithPathFilters(const HiveMultiFileList
 	return result;
 }
 
+//! The filters that reference one partition key and nothing else, as a filter on that key's values: the filter is
+//! evaluated with the value in place of the key column, as HivePartitionPruner evaluates it on one partition
+class ExpressionKeyFilter : public PartitionProjection::KeyFilter {
+public:
+	ExpressionKeyFilter(ClientContext &context, const HiveScanInfo &info, TableIndex table_index,
+	                    const vector<PartitionKeyProjection> &projections, idx_t key_index)
+	    : context(context), info(info), table_index(table_index), projections(projections), key_index(key_index) {
+	}
+
+	void Add(const Expression &filter, idx_t filter_index) {
+		filters.push_back(filter.Copy());
+		filter_indexes.push_back(filter_index);
+		pruned.push_back(false);
+	}
+	//! The filters that dropped a value, as indexes into the pushed-down list: what EXPLAIN lists as file filters
+	vector<idx_t> PruningFilterIndexes() const {
+		vector<idx_t> result;
+		for (idx_t i = 0; i < filters.size(); i++) {
+			if (pruned[i]) {
+				result.push_back(filter_indexes[i]);
+			}
+		}
+		return result;
+	}
+
+	bool EqualityConstants(vector<Value> &constants) const override {
+		for (idx_t i = 0; i < filters.size(); i++) {
+			auto shape = ShapeOf(*filters[i]);
+			if (shape.kind == Shape::Kind::VALUES) {
+				// the predicate drops every other value of the key, though it is never evaluated on one
+				constants = std::move(shape.values);
+				pruned[i] = true;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool ConstrainsRange() const override {
+		for (auto &filter : filters) {
+			if (ShapeOf(*filter).kind == Shape::Kind::RANGE) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void NarrowIntegerRange(int64_t &lower, int64_t &upper) const override {
+		for (idx_t i = 0; i < filters.size(); i++) {
+			auto shape = ShapeOf(*filters[i]);
+			if (shape.kind != Shape::Kind::RANGE) {
+				continue;
+			}
+			bool moved = false;
+			for (auto &bound : shape.bounds) {
+				moved = Tighten(bound.first, bound.second, lower, upper) || moved;
+			}
+			if (moved) {
+				// the comparison drops the values it leaves out, though it is never evaluated on one
+				pruned[i] = true;
+			}
+		}
+	}
+
+	bool Keep(const string &value) const override {
+		for (idx_t i = 0; i < filters.size(); i++) {
+			auto copy = filters[i]->Copy();
+			ReplaceKeyRefs(copy, value);
+			Value result;
+			if (!copy->IsScalar() || !copy->IsFoldable() ||
+			    !ExpressionExecutor::TryEvaluateScalar(context, *copy, result)) {
+				continue;
+			}
+			if (result.IsNull() || !result.GetValue<bool>()) {
+				pruned[i] = true;
+				return false;
+			}
+		}
+		return true;
+	}
+
+private:
+	//! Replace references to the key's column by 'value', read as the column's type
+	void ReplaceKeyRefs(unique_ptr<Expression> &expr, const string &value) const {
+		ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(expr, [&](BoundColumnRefExpression &colref,
+		                                                                               unique_ptr<Expression> &ref) {
+			if (colref.Binding().table_index != table_index) {
+				return;
+			}
+			auto column_index = colref.Binding().column_index.GetIndex();
+			for (auto &projection : projections) {
+				if (projection.projected_column_index == column_index && projection.partition_key_index == key_index) {
+					ref = make_uniq<BoundConstantExpression>(GlueTypes::PartitionValue(
+					    context, info.partition_keys[key_index], value, colref.GetReturnType()));
+					return;
+				}
+			}
+		});
+	}
+
+	//! What one filter says about the key, in the terms Athena's shim reads a column's domain: the set of values it
+	//! names, the range it bounds the key to, or nothing a key value can be read from. Every shape the optimizer hands
+	//! down is classified here and nowhere else; a shape not listed is NONE, which the callers treat as "evaluate the
+	//! filter on each value" (Keep)
+	struct Shape {
+		enum class Kind : uint8_t { NONE, VALUES, RANGE };
+		Kind kind = Kind::NONE;
+		//! VALUES: the constants named; none for `key IS NULL`, which names no value
+		vector<Value> values;
+		//! RANGE: the comparisons that bound the key, each a type and its constant; empty for a range no arithmetic
+		//! can use (<>, IS NOT NULL, NOT of a set, a prefix, an OR of ranges)
+		vector<pair<ExpressionType, Value>> bounds;
+	};
+
+	static Shape Values(vector<Value> values) {
+		Shape shape;
+		shape.kind = Shape::Kind::VALUES;
+		shape.values = std::move(values);
+		return shape;
+	}
+	static Shape Range(vector<pair<ExpressionType, Value>> bounds = {}) {
+		Shape shape;
+		shape.kind = Shape::Kind::RANGE;
+		shape.bounds = std::move(bounds);
+		return shape;
+	}
+
+	Shape ShapeOf(const Expression &filter) const {
+		// a BOOLEAN key on its own is `key = true`, as Trino reads it
+		if (IsKey(filter) && filter.GetReturnType().id() == LogicalTypeId::BOOLEAN) {
+			return Values({Value::BOOLEAN(true)});
+		}
+		switch (filter.GetExpressionClass()) {
+		case ExpressionClass::BOUND_OPERATOR:
+			return ShapeOfOperator(filter.Cast<BoundOperatorExpression>());
+		case ExpressionClass::BOUND_CONJUNCTION:
+			return ShapeOfConjunction(filter.Cast<BoundConjunctionExpression>());
+		case ExpressionClass::BOUND_FUNCTION:
+			break;
+		default:
+			return Shape();
+		}
+		auto &function = filter.Cast<BoundFunctionExpression>();
+		if (filter.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
+			if (!IsKey(BoundBetweenExpression::Input(function))) {
+				return Shape();
+			}
+			vector<pair<ExpressionType, Value>> bounds;
+			Value constant;
+			if (ConstantOf(BoundBetweenExpression::LowerBound(function), constant)) {
+				bounds.emplace_back(BoundBetweenExpression::LowerComparisonType(function), constant);
+			}
+			if (ConstantOf(BoundBetweenExpression::UpperBound(function), constant)) {
+				bounds.emplace_back(BoundBetweenExpression::UpperComparisonType(function), constant);
+			}
+			return Range(std::move(bounds));
+		}
+		if (BoundComparisonExpression::IsComparison(filter)) {
+			return ShapeOfComparison(function);
+		}
+		if (BoundCastExpression::IsCast(filter) || filter.GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+			return Shape();
+		}
+		// a literal prefix bounds the key to a range, as Trino's domain translation reads it; any other function of the
+		// key, a LIKE with an ESCAPE clause (the three-argument like_escape) included, names nothing it can use
+		auto &children = function.GetChildren();
+		if (children.size() != 2 || !IsKey(*children[0])) {
+			return Shape();
+		}
+		auto &name = function.Function().GetName();
+		if (name == "prefix" || name == "starts_with" || name == "^@") {
+			return Range();
+		}
+		Value pattern;
+		if (name == "~~" && ConstantOf(*children[1], pattern) && !pattern.IsNull()) {
+			auto text = StringValue::Get(pattern);
+			if (!text.empty() && text[0] != '%' && text[0] != '_') {
+				return Range();
+			}
+		}
+		return Shape();
+	}
+
+	Shape ShapeOfComparison(const BoundFunctionExpression &comparison) const {
+		auto &left = BoundComparisonExpression::Left(comparison);
+		auto &right = BoundComparisonExpression::Right(comparison);
+		auto type = comparison.GetExpressionType();
+		Value constant;
+		if (IsKey(left) && ConstantOf(right, constant)) {
+			// key <op> constant
+		} else if (IsKey(right) && ConstantOf(left, constant)) {
+			type = FlipComparisonExpression(type);
+		} else {
+			// `hour // 2 = 5` names values of an expression, not of the key
+			return Shape();
+		}
+		switch (type) {
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+			return Values({std::move(constant)});
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			return Range({{type, std::move(constant)}});
+		default:
+			// <> and IS DISTINCT FROM leave everything but one value: a range no bound describes
+			return Range();
+		}
+	}
+
+	Shape ShapeOfOperator(const BoundOperatorExpression &op) const {
+		auto &children = op.GetChildren();
+		if (children.empty()) {
+			return Shape();
+		}
+		auto &first = *children[0];
+		switch (op.GetExpressionType()) {
+		case ExpressionType::COMPARE_IN: {
+			if (!IsKey(first)) {
+				return Shape();
+			}
+			vector<Value> constants;
+			for (idx_t i = 1; i < children.size(); i++) {
+				Value constant;
+				if (!ConstantOf(*children[i], constant)) {
+					return Shape();
+				}
+				constants.push_back(std::move(constant));
+			}
+			return Values(std::move(constants));
+		}
+		case ExpressionType::OPERATOR_IS_NULL:
+			return IsKey(first) ? Values({}) : Shape();
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+			return IsKey(first) ? Range() : Shape();
+		case ExpressionType::OPERATOR_NOT: {
+			// NOT over the key, over a set (NOT IN arrives as NOT (k IN (...))) or over a bounded range leaves a range,
+			// as Athena reads them; NOT over a function of the key (NOT LIKE 'a%' arrives as NOT prefix(k, 'a')) names
+			// nothing Athena can read a value from. The rewriter folds NOT over a comparison or a conjunction but not
+			// a double negation, so NOT (k NOT IN (...)) arrives as NOT (NOT (k IN (...))) and reads as its inner shape
+			if (first.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+				return ShapeOf(*first.Cast<BoundOperatorExpression>().GetChildren()[0]);
+			}
+			if (IsKey(first)) {
+				return Range();
+			}
+			auto inner = ShapeOf(first);
+			if (inner.kind == Shape::Kind::VALUES || (inner.kind == Shape::Kind::RANGE && !inner.bounds.empty())) {
+				return Range();
+			}
+			return Shape();
+		}
+		default:
+			return Shape();
+		}
+	}
+
+	Shape ShapeOfConjunction(const BoundConjunctionExpression &conjunction) const {
+		if (conjunction.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+			// a set when every member names values (`key IS NULL` names none); a range as soon as one member is a
+			// range; nothing when a member names nothing
+			vector<Value> values;
+			bool range = false;
+			for (auto &child : conjunction.GetChildren()) {
+				auto shape = ShapeOf(*child);
+				switch (shape.kind) {
+				case Shape::Kind::NONE:
+					return Shape();
+				case Shape::Kind::RANGE:
+					range = true;
+					break;
+				case Shape::Kind::VALUES:
+					values.insert(values.end(), shape.values.begin(), shape.values.end());
+					break;
+				}
+			}
+			return range ? Range() : Values(std::move(values));
+		}
+		// AND (only below an OR: a top-level one was split before the pushdown): the values any member names, the
+		// other members being checked on each value; else the bounds of its ranges
+		vector<pair<ExpressionType, Value>> bounds;
+		bool range = false;
+		for (auto &child : conjunction.GetChildren()) {
+			auto shape = ShapeOf(*child);
+			if (shape.kind == Shape::Kind::VALUES) {
+				return shape;
+			}
+			if (shape.kind == Shape::Kind::RANGE) {
+				range = true;
+				bounds.insert(bounds.end(), shape.bounds.begin(), shape.bounds.end());
+			}
+		}
+		return range ? Range(std::move(bounds)) : Shape();
+	}
+
+	//! Whether 'side' folds to a constant, and which
+	bool ConstantOf(const Expression &side, Value &result) const {
+		return side.IsFoldable() && side.IsScalar() && ExpressionExecutor::TryEvaluateScalar(context, side, result);
+	}
+	//! Whether 'side' is the key itself, or the key cast to an integer type every value of it survives (the binder
+	//! widens the column to meet a wider constant: `hour > 100000000000`); `hour // 2 = 5` names values of an
+	//! expression, not of the key
+	static bool IsKey(const Expression &side) {
+		if (side.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			return true;
+		}
+		if (!BoundCastExpression::IsCast(side)) {
+			return false;
+		}
+		auto &cast = side.Cast<BoundFunctionExpression>();
+		auto &child = BoundCastExpression::Child(cast);
+		auto &from = child.GetReturnType();
+		auto &to = cast.GetReturnType();
+		// both integral: a string column compares text, and a cast to text or a decimal is not an integer comparison
+		return child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		       !BoundCastExpression::IsTryCast(cast) && from.IsIntegral() && to.IsIntegral() &&
+		       BoundCastExpression::CastIsInvertible(from, to);
+	}
+
+	//! Tightens the bounds with `key <type> constant`; whether a bound moved. The constant is read as a HUGEINT, so one
+	//! wider than the key's type (`account > 10000000000000000000`) bounds the key too: above every BIGINT it leaves
+	//! nothing to a > and everything to a <, below every BIGINT the reverse
+	static bool Tighten(ExpressionType type, const Value &constant, int64_t &lower, int64_t &upper) {
+		auto wide = constant.DefaultTryCastAs(LogicalType::HUGEINT, nullptr, true);
+		if (!wide || wide->IsNull() || lower > upper) {
+			// not an integer, or nothing left to drop
+			return false;
+		}
+		auto value = wide->GetValue<hugeint_t>();
+		auto max = hugeint_t(NumericLimits<int64_t>::Maximum());
+		auto min = hugeint_t(NumericLimits<int64_t>::Minimum());
+		auto new_lower = lower;
+		auto new_upper = upper;
+		switch (type) {
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			if (value < min) {
+				return false;
+			}
+			if (value > max || (type == ExpressionType::COMPARE_GREATERTHAN && value == max)) {
+				new_lower = 1;
+				new_upper = 0;
+			} else {
+				auto bound = Hugeint::Cast<int64_t>(value);
+				new_lower = MaxValue<int64_t>(lower, type == ExpressionType::COMPARE_GREATERTHAN ? bound + 1 : bound);
+			}
+			break;
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			if (value > max) {
+				return false;
+			}
+			if (value < min || (type == ExpressionType::COMPARE_LESSTHAN && value == min)) {
+				new_lower = 1;
+				new_upper = 0;
+			} else {
+				auto bound = Hugeint::Cast<int64_t>(value);
+				new_upper = MinValue<int64_t>(upper, type == ExpressionType::COMPARE_LESSTHAN ? bound - 1 : bound);
+			}
+			break;
+		default:
+			// an equality is EqualityConstants', and a <> names no range
+			return false;
+		}
+		bool moved = new_lower != lower || new_upper != upper;
+		lower = new_lower;
+		upper = new_upper;
+		return moved;
+	}
+
+	ClientContext &context;
+	const HiveScanInfo &info;
+	TableIndex table_index;
+	const vector<PartitionKeyProjection> &projections;
+	idx_t key_index;
+	vector<unique_ptr<Expression>> filters;
+	vector<idx_t> filter_indexes;
+	//! Per filter, whether it dropped a value (set while the key's values are enumerated)
+	mutable vector<bool> pruned;
+};
+
+//! The partition key the filter references, when it references that key and no other column of the scan
+static optional_idx SingleKeyOf(const Expression &filter, TableIndex table_index,
+                                const vector<PartitionKeyProjection> &projections) {
+	optional_idx key;
+	bool single = true;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(filter, [&](const BoundColumnRefExpression &colref) {
+		if (colref.Binding().table_index != table_index) {
+			single = false;
+			return;
+		}
+		auto column_index = colref.Binding().column_index.GetIndex();
+		for (auto &projection : projections) {
+			if (projection.projected_column_index == column_index) {
+				if (key.IsValid() && key.GetIndex() != projection.partition_key_index) {
+					single = false;
+				}
+				key = projection.partition_key_index;
+				return;
+			}
+		}
+		single = false;
+	});
+	return single ? key : optional_idx();
+}
+
 //! Which projected columns ('column_ids' into 'column_names') are partition keys
 static vector<PartitionKeyProjection> PartitionKeyProjections(const HiveScanInfo &info,
                                                               const vector<column_t> &column_ids,
@@ -1600,15 +2080,45 @@ unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientConte
 	// before its directory is listed. Such a filter is then true of every row read and is removed, as DuckDB's own
 	// hive partitioning does: kept, the optimizer would cost it a second time (a range filter keeps a fifth of the
 	// rows the pruning already narrowed down).
-	// first use of the partitions: loaded here, with the filters known
+	// first use of the partitions: loaded here, with the filters known. A projected table derives its partitions with
+	// the filters on one key applied to that key's values, before the cross product
+	unordered_set<idx_t> pruning_filters;
+	if (info.projection && !info.PartitionsLoaded()) {
+		vector<unique_ptr<ExpressionKeyFilter>> key_filters(info.partition_keys.size());
+		for (idx_t filter_index = 0; filter_index < filters.size(); filter_index++) {
+			auto key = SingleKeyOf(*filters[filter_index], pushdown_info.table_index, projections);
+			if (!key.IsValid()) {
+				continue;
+			}
+			auto &key_filter = key_filters[key.GetIndex()];
+			if (!key_filter) {
+				key_filter = make_uniq<ExpressionKeyFilter>(context, info, pushdown_info.table_index, projections,
+				                                            key.GetIndex());
+			}
+			key_filter->Add(*filters[filter_index], filter_index);
+		}
+		vector<optional_ptr<const PartitionProjection::KeyFilter>> pointers;
+		for (auto &key_filter : key_filters) {
+			pointers.emplace_back(key_filter.get());
+		}
+		// a filter that narrowed its key pruned partitions, as EXPLAIN reports it
+		auto narrowed = info.DerivePartitions(context, pointers);
+		for (idx_t key = 0; key < narrowed.size(); key++) {
+			if (narrowed[key] && key_filters[key]) {
+				auto indexes = key_filters[key]->PruningFilterIndexes();
+				pruning_filters.insert(indexes.begin(), indexes.end());
+			}
+		}
+	}
 	auto candidates = hive_list.PartitionIndexes();
 	auto partitions = info.Partitions(context);
-	unordered_set<idx_t> pruning_filters;
 	unordered_set<idx_t> decided_filters;
 	HivePartitionPruner pruner(context, info, *partitions, pushdown_info.table_index, projections);
 	auto partitions_to_read = pruner.PartitionsToRead(*candidates, filters, pruning_filters, decided_filters);
 	AddPruningFiltersToExtraInfo(pushdown_info.extra_info, filters, pruning_filters);
-	if (!pushdown_info.extra_info.total_files.IsValid()) {
+	// the first pushdown of this scan starts the retained filters; a later one (a predicate pushed into a materialized
+	// CTE) adds to them. filtered_files is set below on every pushdown; total_files is not for a product over 2^64
+	if (!pushdown_info.extra_info.filtered_files.IsValid()) {
 		pushdown_info.extra_info.file_filter_expressions = vector<unique_ptr<Expression>>();
 	}
 	vector<unique_ptr<Expression>> remaining_filters;
@@ -1620,8 +2130,10 @@ unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientConte
 		}
 	}
 	filters = std::move(remaining_filters);
-	// reported as files in EXPLAIN, but these are partitions: nothing has been listed yet
-	pushdown_info.extra_info.total_files = candidates->size();
+	// reported as files in EXPLAIN, but these are partitions: nothing has been listed yet; a projected table reports
+	// every partition its parameters describe, pruned ones included
+	pushdown_info.extra_info.total_files =
+	    info.projection ? ProjectedPartitionCount(info) : optional_idx(candidates->size());
 	pushdown_info.extra_info.filtered_files = partitions_to_read.size();
 	if (partitions_to_read.size() == candidates->size()) {
 		return FileListWithPathFilters(hive_list, std::move(path_filters));

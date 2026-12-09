@@ -124,10 +124,74 @@ Every format is scanned through a custom `MultiFileReader` (`HiveMultiFileReader
   reads one of them and the location holds data files: Hive engines read such a file once for each partition, which
   DuckDB does not. `s3a://` and `s3n://` locations name the same bucket and key as `s3://`, and a location is read as
   registered, including a `//` in its path. A table without data files (just created) scans as empty.
-- A partitioned table with Athena partition projection (`projection.enabled = true`) is refused on read and write
-  rather than scanned: Athena derives its partitions from the `projection.*` parameters and ignores the registered
-  ones, which such a table usually has none of, so a scan would silently read nothing. To read it, set
-  `projection.enabled` to `false` and register its partitions (`ALTER TABLE ... ADD PARTITION`, `glue_add_partition`).
+- A partitioned table with Athena partition projection (`projection.enabled = true`, trimmed, case-insensitive) is
+  read the way Athena reads it: the partitions are the cross product of every partition key's projected values, as
+  the `projection.<key>.*` table parameters describe them, and the partitions registered in Glue are ignored (no
+  `GetPartitions` call). A projected partition without files reads as empty; a value outside the projected ones is
+  not an error. Supported, as Athena documents them:
+  - `type = enum`: `values`, comma-separated; white space is part of a value, an empty element is skipped, a repeated
+    value counts once.
+  - `type = integer`: `range = min,max` (inclusive, 64-bit), `interval` (default 1), `digits` (zero-padded width,
+    the sign included, as Java's `%0Nd`).
+  - `type = date`: `range = min,max` with each bound written in `format` or as `NOW[ +|- n YEARS|MONTHS|WEEKS|DAYS|
+    HOURS|MINUTES|SECONDS]` (singular too, any case); `NOW` is the start of the transaction (what `now()` returns),
+    in UTC. `interval` and `interval.unit` (any `java.time` `ChronoUnit` from `MILLENNIA` to `NANOS`, as in Athena)
+    step from the lower bound and count only together, as in Athena (an `interval` without its unit is ignored, and so
+    is a unit without an `interval`, which still has to name a unit); otherwise
+    the step is one of the format's finest field: a day with a day field, a month with a month field and no day, a year
+    with only a year; a format with time fields requires both. Both bounds are truncated to the format's precision
+    first. A step finer than the format spells each partition once (the directories are visited, not the steps), and a
+    DATE or TIMESTAMP column reads the directory (`y=2021` is 2021-01-01).
+    Stepping by months clamps the day to the month's length and carries on from there (`01-31, 02-29, 03-29, ...`),
+    as Java does. `format` is a Java `DateTimeFormatter` pattern with a year field, restricted to the letters `y` `M`
+    `d` `H` `m` `s` `S` with Java's rules (one letter the minimum digits, more a zero-padded width, `yy` the last two
+    digits, `MMM` / `MMMM` the English month name, `S...` the fraction truncated to the count, a field that appears
+    twice reading one value), quoted literals (`'T'`, `''` a quote) and punctuation; any other letter, `[ ] { } #`, an
+    unterminated quote or a pattern without a year field fails the scan naming it. A `DATE`
+    partition column reads the value as a date and a `TIMESTAMP` column as a timestamp whatever the directory
+    format; a string column reads the formatted text.
+  - `type = injected`: the key has no value list; the query supplies it with an equality or IN on the column (`k = 'a'`,
+    `k IN ('a', 'b')`, `k = 'a' OR k = 'b'`, a constant expression), one partition per distinct value, spelled as the
+    column type's text (`k=7/`, `k=true/`, `k=12.34/`, `k=2024-01-15/`; a TIMESTAMP column is refused, as Athena
+    refuses it; a FLOAT or DOUBLE value is spelled as DuckDB prints it). Without such a predicate, or with one that
+    names no value (`k > 'a'`, `k LIKE 'a%'`, `k IS NULL`, `k = ''`, a function of the column), the scan fails naming
+    the column, as Athena's does, adding that the predicate names no values when it constrains the column to a range
+    (a LIKE with an ESCAPE clause is not read and gets the shorter message);
+    other predicates on the column filter the values. A table with an injected key lists its derived partitions one
+    by one and never the table location, whose contents no parameter bounds, unless `hive_partition_listing_threshold`
+    is set.
+  - Locations: `storage.location.template` with a `${key}` placeholder for every partition key, else
+    `<location>/<key1>=<value1>/<key2>=<value2>/`. Values are substituted as written in both, as Athena does: no
+    escaping, so `a:b` is the directory `k=a:b/` (Hive would write `k=a%3Ab/`).
+  - A missing or malformed parameter (a key without `projection.<key>.type`, a range that is not two values or runs
+    backwards, a template without a key's placeholder, ...) fails the scan with an `Invalid Input Error` naming the
+    parameter or column.
+  - A filter on one partition column narrows that column's projected values before the cross product is derived: an
+    equality or IN on an integer key of an integer or string column is checked against the range without enumerating
+    it, a comparison (`<`, `BETWEEN`, ...) on an integer key of an integer column narrows the range arithmetically
+    (also when the constant is a wider integer than the column), and any other predicate (`hour % 2 = 1`, a comparison
+    with a non-integer constant or on a string column, a floating-point column) enumerates the key's remaining values
+    and tests each. A filter over two partition columns, or a join filter applied when the scan
+    starts, prunes the derived partitions afterwards, as for registered partitions.
+    `glue_projection_max_partitions` (default 100000) is the most partitions a scan may derive after that narrowing:
+    over it the scan fails naming the setting before anything is derived, and an integer key with more values left to
+    enumerate than the cap fails the same way before the first, so an open-ended date range or a wide integer range
+    costs neither time nor memory nor S3 listings. Athena counts its limit (Trino's `hive.max-partitions-per-scan`) the
+    same way, after the static predicates and before join filters. EXPLAIN's `Scanning Files` counts the partitions
+    kept out of every partition the parameters describe, and names no total when their product does not fit 64 bits.
+  - `INSERT` and `COPY ... FROM` write their files where the projection reads them, under `storage.location.template` or
+    in `<key>=<value>` directories, the value spelled as the projection does (padded to `digits`, a date in its
+    `format`, an injected value as the column type's text), and register no partition, as Athena's `INSERT` does. A
+    failed `INSERT` is rolled back as for any other table; under a template the rollback lists the template's literal
+    directory, where the files are written, instead of the table's location. A
+    partition value the projection does not derive (an enum value not listed, an integer outside the range or off the
+    interval, a date outside the range or off the step, NULL, an empty injected value, a value spelling an empty, `.` or
+    `..` path segment) fails the statement, naming the column and the value (and the parameter that excludes it), or the
+    directory that can not be written; Athena refuses the same values but the last. `CREATE TABLE ... AS` with
+    projection parameters stays refused, as Athena's CTAS cannot configure projection: create the table, then `INSERT`.
+    `glue_partitions()` keeps listing the registered partitions only, as Athena's `SHOW PARTITIONS` does. A
+    `storage.location.template` with no directory before its first placeholder (`${k}/...`, `/${k}/...`, a placeholder
+    bucket), or an empty segment before it (`.../a//${k}`), fails the statement naming the parameter.
 - Partition column values are the values Glue stores for the partition, not the directory names, typed as Glue's
   partition keys. Files are listed lazily: filters on partition columns, including those a join derives from its
   build side when the scan starts, are applied to the partition values first, so only the partitions a query reads
@@ -657,8 +721,9 @@ The `GlueScan` log type (`INFO`) records what each scan of a Hive table does, on
 `scan_id` that numbers the scans of a query from 1:
 
 - `partitions`: the table's `partitions` were loaded, taking `duration_ms`;
-- `plan`: of `partitions`, `partitions_read` are read, with `listings` S3 listings; `detail` is `root` when they are
-  listed in one listing of the table location, else `partitions`;
+- `plan`: of `partitions` (for a projected table, every partition its parameters describe), `partitions_read` are
+  read, with `listings` S3 listings; `detail` is `root` when they are listed in one listing of the table location, else
+  `partitions`;
 - `listing`: one listing (`detail`: `table`, `root` or `partition`) of `partitions_read` partitions found `files`
   data files in `duration_ms`. A table location is listed a page at a time while the scan reads files, and
   `duration_ms` counts only the listing; a scan that stops before the listing ends (`LIMIT`) logs it when the scan
