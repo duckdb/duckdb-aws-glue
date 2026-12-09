@@ -77,20 +77,19 @@ SELECT glue_calls('GetTables'), glue_calls('GetTable');
 ----
 2	0
 
-# INSERT ... SELECT and CREATE TABLE AS
-statement ok
-CREATE TEMP TABLE tpe_sink (id INTEGER);
-
+# INSERT ... SELECT, its target too, and CREATE TABLE AS
 statement ok
 CALL truncate_duckdb_logs();
 
 statement ok
-INSERT INTO tpe_sink SELECT id FROM my_datalake.{GLUE_TEST_DB}.tpe_t1 JOIN my_datalake.{GLUE_TEST_DB}.tpe_t2 USING (id);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.tpe_t3
+SELECT id FROM my_datalake.{GLUE_TEST_DB}.tpe_t1 JOIN my_datalake.{GLUE_TEST_DB}.tpe_t2 USING (id);
 
+# binding sends no GetTable; the one GetTable is the write reading the target again to update its statistics
 query II
 SELECT glue_calls('GetTables'), glue_calls('GetTable');
 ----
-1	0
+1	1
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -120,6 +119,32 @@ query II
 SELECT glue_calls('GetTables'), glue_calls('GetTable');
 ----
 1	0
+
+# nor one declared in a set operation's branch inside a derived table, or in an INSERT's query
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM ((WITH tpe_t4 AS (SELECT 1 AS id) SELECT id FROM tpe_t4) UNION ALL SELECT 2) AS sub;
+----
+2
+
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+0	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.tpe_t3 WITH tpe_t4 AS (SELECT 1 AS id) SELECT id FROM tpe_t4;
+
+# the GetTable is the statistics update, as above
+query II
+SELECT glue_calls('GetTables'), glue_calls('GetTable');
+----
+1	1
 
 # 'my_datalake.tpe_t4' names the catalog, not a database my_datalake: left to binding
 statement ok

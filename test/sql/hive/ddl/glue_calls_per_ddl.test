@@ -290,7 +290,7 @@ BatchCreatePartition	1
 BatchGetPartition	1
 BatchUpdatePartition	1
 GetPartitions	1
-GetTable	1
+GetTables	1
 
 #---------------------------------------------------------------------------
 # RENAME PARTITION through ALTER TABLE and through glue_rename_partition

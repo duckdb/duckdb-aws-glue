@@ -25,7 +25,7 @@
 #include <aws/core/Aws.h>
 #include <mutex>
 #include "catalog/glue_catalog.hpp"
-#include "catalog/glue_table_prefetch.hpp"
+#include "catalog/glue_statement_prefetch.hpp"
 #include "catalog/glue_transaction_manager.hpp"
 
 namespace duckdb {
@@ -234,7 +234,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// ATTACH '<catalog id>' (TYPE GLUE)
 	StorageExtension::Register(config, "glue", make_shared_ptr<GlueStorageExtension>());
 	PlannerExtension table_prefetch;
-	table_prefetch.pre_bind_function = GlueTablePrefetch::PreBind;
+	table_prefetch.pre_bind_function = GlueStatementPrefetch::PreBind;
 	PlannerExtension::Register(config, std::move(table_prefetch));
 
 	loader.RegisterFunction(GetGlueGetTableResponseFunction());

@@ -364,13 +364,19 @@ a file added to an existing partition is seen by the next query (the scans of on
 `glue_cache_listings`, after the next cache clear.
 
 Before a statement is bound, the Glue tables it names are fetched with one `GetTables` per database whose `Expression`
-lists them (`glue_batch_table_lookup`, default true), instead of a `GetTable` per table. So even a single-table
+lists them, instead of a `GetTable` per table (`glue_batch_table_lookup`, default true). So even a single-table
 statement is authorized by `glue:GetTables`, not `glue:GetTable`; with `glue_batch_table_lookup = false` every table is
-looked up with its own `GetTable`. Names are lower-cased first. Names with characters other than letters, digits and
-`_`, the `catalog.table` form, tables behind views, statements other than `SELECT`, `INSERT`, `CREATE TABLE ... AS` and
-`EXPLAIN`, and tables `GetTables` does not return are looked up while the statement is bound, as before. If `GetTables`
-fails, binding looks the tables up, so a Glue outage doubles a statement's failing requests. If it is refused for lack
-of permission, the attach pays one refused request and looks tables up one by one from then on.
+looked up with its own `GetTable`.
+
+Only the first page of that `GetTables` is read, since Glue applies the `Expression` to one page of about 100 tables at
+a time. A table not on that page is looked up while binding, and the attach stops prefetching a database larger than one
+page, so such a database costs one extra request once per attach. Binding also looks up, as before, names with
+characters other than letters, digits and `_` (names are lower-cased first), the `catalog.table` form, tables behind
+views, tables `GetTables` does not return, and the tables of statements other than `SELECT`, `INSERT`,
+`CREATE TABLE ... AS` and `EXPLAIN`. A missing table, or one found only in a later Glue database of the search path,
+costs one extra request. If `GetTables` fails, binding looks the tables up, so a Glue outage doubles a statement's
+failing requests; if it is refused for lack of permission, the attach pays one refused request and looks tables up one
+by one from then on.
 
 With `SET glue_metadata_cache_scope = 'connection'` the cache also serves the connection's later transactions. It is
 per connection — two connections never share one — so another connection's write stays unseen until something clears

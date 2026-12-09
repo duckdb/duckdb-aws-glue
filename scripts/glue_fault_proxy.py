@@ -21,7 +21,10 @@ SLOW_PARTITIONS_SECONDS, so a statement timeout lands while partitions are regis
 fault_recreated_during_write* database finds the table dropped and created again by another client, and then fails
 with InternalServiceException, so the write that registers them fails with a table that is no longer its own. A
 request on a fault_throttled* database is answered with ThrottlingException on its first attempt (the SDK's
-amz-sdk-request header) and forwarded when the SDK retries it."""
+amz-sdk-request header) and forwarded when the SDK retries it. A GetTables with an Expression on a fault_paged_listing*
+database is answered with a NextToken, and its next page holds no tables, as AWS Glue filters a database's tables page
+by page; on a fault_paged_listing_late* database its first page holds none either, as for tables that sort onto a later
+page."""
 
 import argparse
 import http.client
@@ -54,6 +57,10 @@ SLOW_PARTITIONS_SECONDS = 4
 # GetTables on a database with this prefix is forwarded after a delay
 SLOW_LISTING_PREFIX = "fault_slow_listing"
 SLOW_LISTING_SECONDS = 0.1
+# a filtered GetTables on a database with this prefix gets one more, empty page, as AWS Glue gives
+PAGED_LISTING_PREFIX = "fault_paged_listing"
+# ... and on one with this prefix, its first page is empty too
+PAGED_LATE_PREFIX = "fault_paged_listing_late"
 # BatchCreatePartition on a database with this prefix finds its table recreated by another client, and then fails
 RECREATED_PREFIX = "fault_recreated_during_write"
 # BatchCreatePartition on a database with this prefix races another client registering the partitions elsewhere
@@ -95,6 +102,19 @@ def is_denied_table(target, request):
 def without_denied_tables(data):
     result = json.loads(data)
     result["TableList"] = [t for t in result.get("TableList", []) if not t["Name"].startswith(DENIED_TABLE_PREFIX)]
+    return json.dumps(result).encode()
+
+
+def is_paged_listing(target, database, request):
+    return target == "AWSGlue.GetTables" and database.startswith(PAGED_LISTING_PREFIX) and "Expression" in request
+
+
+def as_next_page(data, request, database):
+    result = json.loads(data)
+    if "NextToken" in request or database.startswith(PAGED_LATE_PREFIX):
+        result["TableList"] = []
+    if "NextToken" not in request:
+        result["NextToken"] = "next-page"
     return json.dumps(result).encode()
 
 
@@ -233,6 +253,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if target == "AWSGlue.GetTables" and status == 200:
             data = without_denied_tables(data)
+        if is_paged_listing(target, database, request) and status == 200:
+            data = as_next_page(data, request, database)
         self.reply(status, headers, data)
 
     def forward(self, target, body):
