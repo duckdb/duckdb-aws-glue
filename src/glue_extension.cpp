@@ -13,6 +13,7 @@
 #include "functions/glue_repair_table.hpp"
 #include "execution/glue_written_files.hpp"
 #include "grammar/glue_grammar.hpp"
+#include "planning/hive_limit_bound.hpp"
 #include "planning/stats/hive_stats.hpp"
 #include "api/glue_api.hpp"
 #include "api/glue_http_client.hpp"
@@ -153,6 +154,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "the partitions a scan reads. Default false, as for read_parquet with hive partitioning.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 
+	config.AddExtensionOption(HiveLimitBoundScans::SETTING,
+	                          "A scan that only a constant LIMIT of at most this many rows (no OFFSET) and projections "
+	                          "read is planned without an estimate, so planning it loads no partitions and lists "
+	                          "nothing. A LIMIT above late_materialization_max_rows becomes a join of the scan with a "
+	                          "copy of it after join ordering, so only EXPLAIN shows a low row estimate for the copy. "
+	                          "0 turns it off. Default 50.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(HiveLimitBoundScans::DEFAULT_MAX_ROWS));
+
 	config.AddExtensionOption("hive_partition_listing_threshold",
 	                          "When set, a scan reading at least this many partitions below the table location lists "
 	                          "the location once (recursively) instead of one listing per partition. Unset (default), "
@@ -212,6 +221,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	if (!instance.ExtensionIsLoaded("parquet")) {
 		throw MissingExtensionException("The glue extension requires the parquet extension to be loaded!");
 	}
+	OptimizerExtension::Register(config, HiveLimitBoundScans());
 	// ATTACH '<catalog id>' (TYPE GLUE)
 	StorageExtension::Register(config, "glue", make_shared_ptr<GlueStorageExtension>());
 

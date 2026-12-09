@@ -45,6 +45,9 @@ struct HiveScanInfo : public TableFunctionInfo {
 	string file_secret;
 	//! Numbers the scans of a query (HiveQueryCache::NextScanId), so the GlueScan log can tell them apart
 	idx_t scan_id = 0;
+	//! Set by HiveLimitBoundScans while only a constant LIMIT and projections read the scan: it is planned without an
+	//! estimate. Shared by every copy of the scan's bind data
+	mutable bool limit_bound = false;
 	//! The partition (index into Partitions()) each listed data file belongs to. Filled in while the file list expands,
 	//! which can run concurrently with opening files.
 	mutable mutex file_partitions_lock;
