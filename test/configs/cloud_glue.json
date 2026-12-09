@@ -99,9 +99,10 @@
 			]
 		},
 		{
-			"reason": "needs the fixture tables with other engines' InputFormats that scripts/docker-compose.yml creates in the local Glue",
+			"reason": "needs the fixture tables with other engines' InputFormats and with type names spelled with spaces that scripts/docker-compose.yml creates in the local Glue",
 			"paths": [
-				"test/sql/hive/bugs/foreign_input_format_as_hive.test"
+				"test/sql/hive/bugs/foreign_input_format_as_hive.test",
+				"test/sql/hive/bugs/glue_type_with_spaces.test"
 			]
 		},
 		{
