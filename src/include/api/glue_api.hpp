@@ -7,6 +7,7 @@
 
 #include "core/glue_info.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/pair.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/set.hpp"
@@ -46,6 +47,11 @@ struct GluePartitionLoad {
 	ErrorData error;
 	//! Whether Glue refused that request for the request rate
 	bool throttled = false;
+	//! Whether Glue refused the expression itself, rather than the request failing. The partitions are then
+	//! fetched without it, since the filters are applied to the partition values anyway
+	bool expression_rejected = false;
+	//! Glue's partition filter syntax: with one, only the partitions it matches are fetched
+	string expression;
 };
 
 //! How a create call ended: the object exists afterwards either way, another client may have created it first
@@ -148,8 +154,13 @@ public:
 	                              const string &table_name, const GluePartitionDetails &partition,
 	                              const vector<string> &new_values);
 	//! List the partitions of a Hive table (GetPartitions, all pages)
+	//! With an 'expression' (Glue's partition filter syntax), only the partitions it matches
+	//! 'expression_rejected', when given, is set when Glue refused 'expression' instead of the refusal failing the
+	//! call; no partitions come back with it set, and the reason is logged where Glue reported it
 	static vector<GluePartitionInfo> GetPartitions(ClientContext &context, GlueCatalog &catalog,
-	                                               const string &database_name, const string &table_name);
+	                                               const string &database_name, const string &table_name,
+	                                               const string &expression = string(),
+	                                               optional_ptr<bool> expression_rejected = nullptr);
 	//! GetPartitions of several tables, their requests run as tasks on DuckDB's threads. The first failed request
 	//! stops the requests not yet sent and is kept on its table; only an interrupt is thrown
 	static void GetPartitionsOfTables(ClientContext &context, GlueCatalog &catalog, vector<GluePartitionLoad> &tables);

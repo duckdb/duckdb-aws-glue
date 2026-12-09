@@ -33,6 +33,8 @@ LISTING_FAULTS = {"fault_access_denied": "AccessDeniedException", "fault_invalid
 # a table with this prefix is one Lake Formation does not let the caller describe: GetTable on it fails with
 # AccessDeniedException, and GetTables leaves it out
 DENIED_TABLE_PREFIX = "fault_denied_"
+# GetPartitions with an Expression on a table with this prefix fails with InvalidInputException, as Glue refuses one
+REFUSED_EXPRESSION_PREFIX = "fault_refused_expression"
 # CreateDatabase / CreateTable on a database with this prefix is forwarded and then reported as lost to another client
 RACED_CREATE_PREFIX = "fault_already_exists"
 # UpdateTable on a database with this prefix races another client's update of the same table
@@ -172,6 +174,9 @@ class Handler(BaseHTTPRequestHandler):
         error = listing_error(target, database)
         if not error and is_denied_table(target, request):
             error = "AccessDeniedException"
+        if (not error and target == "AWSGlue.GetPartitions" and request.get("Expression")
+                and request.get("TableName", "").startswith(REFUSED_EXPRESSION_PREFIX)):
+            error = "InvalidInputException"
         if not error and is_throttled(database, self.headers.get("amz-sdk-request")):
             error = "ThrottlingException"
         if error:

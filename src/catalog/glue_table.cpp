@@ -271,6 +271,7 @@ TableFunction GlueTable::GetHiveScanFunction(ClientContext &context, unique_ptr<
 	}
 	for (auto &key : table_info.partition_keys) {
 		scan_info->partition_keys.push_back(key.name);
+		scan_info->partition_key_glue_types.push_back(key.type);
 	}
 	// the partitions are fetched from Glue on first use (HiveScanInfo::Partitions), not at bind
 	return BindHiveScan(context, std::move(scan_info), bind_data);
