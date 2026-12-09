@@ -1,0 +1,380 @@
+# name: test/sql/hive/hive_scan/scan_partitioned/test_partition_filter_pushdown.test
+# description: glue_partition_filter_pushdown leaves each scan to load its own table's partitions with its filters sent to Glue; off, the partitions of every partitioned table a statement scans load at once. Either way a scan reads the same partitions
+# group: [scan_partitioned]
+
+require httpfs
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+require-env GLUE_TEST_DB
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}'
+);
+
+statement error
+SET glue_partition_filter_pushdown = 'lazy';
+----
+<REGEX>:.*Could not convert string 'lazy' to BOOL.*
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pps_s;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.pps_b;
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pps_s (id INTEGER, amount INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pps_s VALUES (1, 10, 'd1'), (2, 20, 'd1'), (1, 30, 'd2'), (3, 40, 'd2'), (2, 50, 'd3'), (4, 60, 'd3');
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pps_b (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pps_b VALUES (1, 'd1'), (2, 'd2');
+
+statement ok
+CALL enable_logging('GlueScan', storage := 'memory');
+
+#---------------------------------------------------------------------------
+# which tables a statement prefetches
+#---------------------------------------------------------------------------
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+0	2
+
+# false named explicitly is the default, and RESET goes back to it
+statement ok
+SET glue_partition_filter_pushdown = false;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+statement ok
+RESET glue_partition_filter_pushdown;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+# the value is read as a boolean, so 0 and 1 work too
+statement ok
+SET glue_partition_filter_pushdown = 1;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+0	2
+
+statement ok
+SET glue_partition_filter_pushdown = 0;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s JOIN my_datalake.{GLUE_TEST_DB}.pps_b USING (id);
+----
+4
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+1	2
+
+# one partitioned table: there is nothing to prefetch either way
+statement ok
+RESET glue_partition_filter_pushdown;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd1';
+----
+2
+
+query II
+SELECT count(*) FILTER (event = 'prefetch'), count(*) FILTER (event = 'partitions') FROM duckdb_logs_parsed('GlueScan');
+----
+0	1
+
+#---------------------------------------------------------------------------
+# plan shapes that scan one table more than once with different filters: the rows are the same either way
+#---------------------------------------------------------------------------
+foreach pushdown false true
+
+statement ok
+SET glue_partition_filter_pushdown = {pushdown};
+
+# an uncorrelated subquery: its average is over every partition, not only the outer scan's
+query II
+SELECT id, amount FROM my_datalake.{GLUE_TEST_DB}.pps_s
+WHERE dt = 'd3' AND amount > (SELECT avg(amount) FROM my_datalake.{GLUE_TEST_DB}.pps_s) ORDER BY ALL;
+----
+2	50
+4	60
+
+query II
+SELECT dt, count(*) FROM (
+    SELECT * FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd1'
+    UNION ALL SELECT * FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd3')
+GROUP BY dt ORDER BY dt;
+----
+d1	2
+d3	2
+
+# a correlated NOT EXISTS: the inner scan filters on other partitions than the outer one
+query I
+SELECT o.id FROM my_datalake.{GLUE_TEST_DB}.pps_s o
+WHERE o.dt = 'd3' AND NOT EXISTS (SELECT 1 FROM my_datalake.{GLUE_TEST_DB}.pps_s i WHERE i.id = o.id AND i.dt < o.dt)
+ORDER BY ALL;
+----
+4
+
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s a JOIN my_datalake.{GLUE_TEST_DB}.pps_s b USING (id) WHERE a.dt = 'd2';
+----
+3
+
+# a materialized CTE, scanned once, each use filtering a different partition
+query II
+WITH c AS MATERIALIZED (SELECT * FROM my_datalake.{GLUE_TEST_DB}.pps_s)
+SELECT (SELECT sum(amount) FROM c WHERE dt = 'd1'), (SELECT sum(amount) FROM c WHERE dt = 'd3');
+----
+30	110
+
+# a CTE read twice below a LIMIT, which the planner inlines into two scans
+query III
+WITH c AS (SELECT id, amount, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd2')
+SELECT * FROM (SELECT * FROM c UNION ALL SELECT * FROM c LIMIT 10) ORDER BY ALL;
+----
+1	30	d2
+1	30	d2
+3	40	d2
+3	40	d2
+
+# the CTE above filters inside itself, so both copies of the scan want the same partitions. These two
+# put the filter outside, so the copies want different ones. HiveScanInfo is shared by a copy of a
+# scan, and the partitions it holds are set once, so a copy that decided them first would decide them
+# for the other: the second scan would come back short and nothing downstream could tell
+query II
+WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
+SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
+----
+1	d1
+2	d1
+2	d3
+4	d3
+
+# one copy filtered, the other reading every partition
+query I
+WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
+SELECT count(*) FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c LIMIT 100);
+----
+8
+
+endloop
+
+#---------------------------------------------------------------------------
+# the plan of those two: the CTE is inlined into two scans, so the copies are
+# real, and neither of them sends an expression. The copy is made before the
+# filters are pushed down, so it arrives with every partition already loaded
+# and the pushdown is skipped: both scans read 1 of the 3 partitions Glue
+# returned, rather than Glue returning 1. Nothing is lost, the filters are
+# applied to the partition values, and no copy can take another's partitions
+#---------------------------------------------------------------------------
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+# two scans, each with its own filter
+query II
+EXPLAIN WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
+SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
+----
+physical_plan	<REGEX>:.*File Filters: dt = 'd1'.*File Filters: dt = 'd3'.*
+
+# every partition Glue holds reaches both of them
+query II
+EXPLAIN WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_s)
+SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/3.*Scanning Files: 1/3.*
+
+
+#---------------------------------------------------------------------------
+# a scan whose list Glue filtered lists each partition it reads, whatever
+# hive_partition_listing_threshold says: listing the table location instead would
+# return the files of the partitions Glue left out of the list
+#---------------------------------------------------------------------------
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+statement ok
+SET hive_partition_listing_threshold = 1;
+
+statement ok
+CALL enable_logging('GlueScan', storage := 'memory');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+SELECT dt, count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd2' GROUP BY dt;
+----
+d2	2
+
+# the scan listed its partition, not the table location the threshold asks for
+query I
+SELECT detail FROM duckdb_logs_parsed('GlueScan') WHERE event = 'plan';
+----
+partitions
+
+# with the complete list the threshold decides again, and one partition read reaches it
+statement ok
+SET glue_partition_filter_pushdown = false;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+SELECT dt, count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt = 'd2' GROUP BY dt;
+----
+d2	2
+
+query I
+SELECT detail FROM duckdb_logs_parsed('GlueScan') WHERE event = 'plan';
+----
+root
+
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+statement ok
+RESET hive_partition_listing_threshold;
+
+#---------------------------------------------------------------------------
+# an IN of one literal, which the optimizer rewrites to a comparison
+#---------------------------------------------------------------------------
+query I
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.pps_s WHERE dt IN ('d2');
+----
+2
+
+statement ok
+RESET glue_partition_filter_pushdown;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pps_s;
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pps_b;
+
+#---------------------------------------------------------------------------
+# how many times Glue is asked for the partitions of an inlined CTE whose two
+# scans filter different partitions. Counted as moto answers the requests, one
+# per fetch; AWS adds segments. Its own table, since require-env skips the rest
+# of the file and the fixtures above are already dropped
+#---------------------------------------------------------------------------
+require-env GLUE_TEST_CONFIG local
+
+statement ok
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.pps_cte (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.{GLUE_TEST_DB}.pps_cte VALUES (1, 'd1'), (2, 'd1'), (3, 'd2'), (4, 'd3'), (5, 'd3');
+
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+# the Glue operation is in the x-amz-target header, which HTTP logs redact by default
+statement ok
+SET redact_http_logs = false;
+
+statement ok
+CALL enable_logging('HTTP', storage := 'memory');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+WITH c AS (SELECT id, dt FROM my_datalake.{GLUE_TEST_DB}.pps_cte)
+SELECT * FROM (SELECT * FROM c WHERE dt = 'd1' UNION ALL SELECT * FROM c WHERE dt = 'd3' LIMIT 10) ORDER BY ALL;
+----
+1	d1
+2	d1
+4	d3
+5	d3
+
+# one request, and without an expression: the copy is made before the filters are pushed down, so it
+# arrives with every partition loaded and neither scan asks Glue to filter. Two requests would mean
+# each copy filtered for itself; one request with a filtered list would mean one copy took the other's
+query I
+SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-target'] = 'AWSGlue.GetPartitions';
+----
+1
+
+statement ok
+DROP TABLE my_datalake.{GLUE_TEST_DB}.pps_cte;
