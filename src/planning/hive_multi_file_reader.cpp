@@ -1,5 +1,7 @@
 #include "planning/hive_multi_file_reader.hpp"
+#include "planning/hive_partition_pruning.hpp"
 #include "core/hive_location.hpp"
+#include "planning/glue_partition_expression.hpp"
 #include "planning/hive_query_cache.hpp"
 #include "planning/stats/hive_stats.hpp"
 #include "core/glue_log_types.hpp"
@@ -61,6 +63,7 @@
 #include "catalog/glue_table.hpp"
 #include "core/glue_types.hpp"
 #include "functions/hive_reader_call.hpp"
+#include "api/glue_api.hpp"
 
 namespace duckdb {
 
@@ -90,6 +93,20 @@ idx_t HiveScanInfo::GetPartitionKeyIndex(const string &name) const {
 	return DConstants::INVALID_INDEX;
 }
 
+shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::FetchPartitions(ClientContext &context) const {
+	auto &partition_cache = HiveQueryCache::Get(context)->Partitions();
+	if (partition_expression.empty()) {
+		return partition_cache.Get(context, *this);
+	}
+	// GetFiltered fetches every partition itself when Glue refuses the expression, or when a cache holds them all
+	bool filtered;
+	auto result = partition_cache.GetFiltered(context, *this, partition_expression, filtered);
+	if (!filtered) {
+		partition_expression.clear();
+	}
+	return result;
+}
+
 shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientContext &context) const {
 	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
 	if (!partitions) {
@@ -98,13 +115,30 @@ shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientConte
 			partitions = make_shared_ptr<const vector<GluePartitionInfo>>();
 		} else {
 			GlueScanEvent event(Describe(), scan_id, "partitions");
-			partitions = HiveQueryCache::Get(context)->Partitions().Get(context, *this);
+			partitions = FetchPartitions(context);
 			event.partitions = partitions->size();
 			event.Finish();
 			DUCKDB_LOG(context, GlueScanLogType, event);
 		}
 	}
 	return partitions;
+}
+
+void HiveScanInfo::SetPartitionExpression(string expression) const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	if (!partitions) {
+		partition_expression = std::move(expression);
+	}
+}
+
+string HiveScanInfo::PartitionExpression() const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	return partition_expression;
+}
+
+bool HiveScanInfo::PartitionsFiltered() const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	return partitions && !partition_expression.empty();
 }
 
 bool HiveScanInfo::PartitionsLoaded() const {
@@ -453,7 +487,11 @@ void HiveMultiFileList::PlanListings() const {
 	auto partition_requests = below_root.size();
 	bool list_root;
 	auto threshold = ListingThreshold(client_context);
-	if (threshold.IsValid()) {
+	if (scan_info->PartitionsFiltered()) {
+		// Glue returned only the partitions read, so listing the table location would return the files of the ones it
+		// left out. Ahead of hive_partition_listing_threshold, which counts partitions and cannot know this
+		list_root = false;
+	} else if (threshold.IsValid()) {
 		list_root = below_root.size() >= threshold.GetIndex();
 	} else {
 		list_root = root_pages < partition_rounds ||
@@ -970,6 +1008,8 @@ static void HiveScanSerialize(Serializer &serializer, const optional_ptr<Functio
 	// where the table's partition list holds the partitions written above
 	serializer.WritePropertyWithDefault<vector<idx_t>>(118, "partition_indexes",
 	                                                   info.table ? *indexes : vector<idx_t>());
+	serializer.WritePropertyWithDefault<string>(119, "partition_expression",
+	                                            info.table ? info.PartitionExpression() : string());
 }
 
 //! The Glue table a deserialized scan was bound to, while the catalog holds it as the scan read it: the same location
@@ -1069,6 +1109,7 @@ static unique_ptr<FunctionData> HiveScanDeserialize(Deserializer &deserializer, 
 	auto table_name = deserializer.ReadPropertyWithDefault<string>(116, "table");
 	info->file_secret = deserializer.ReadPropertyWithDefault<string>(117, "file_secret");
 	auto partition_indexes = deserializer.ReadPropertyWithDefault<vector<idx_t>>(118, "partition_indexes");
+	info->SetPartitionExpression(deserializer.ReadPropertyWithDefault<string>(119, "partition_expression"));
 	if (partitions.size() != locations.size()) {
 		throw SerializationException("Hive scan of \"%s\": %d partitions but %d partition locations", info->table_name,
 		                             partitions.size(), locations.size());
@@ -1438,83 +1479,6 @@ static unique_ptr<MultiFileList> FileListWithPathFilters(const HiveMultiFileList
 	return result;
 }
 
-struct PartitionKeyProjection {
-	idx_t projected_column_index;
-	idx_t partition_key_index;
-};
-
-//! Replace references to partition columns of the scanned table by the partition's values
-static void ReplacePartitionColumnRefs(ClientContext &context, unique_ptr<Expression> &expr, TableIndex table_index,
-                                       const vector<PartitionKeyProjection> &projections, const HiveScanInfo &info,
-                                       const GluePartitionInfo &partition) {
-	if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-		auto &colref = expr->Cast<BoundColumnRefExpression>();
-		if (colref.Binding().table_index != table_index) {
-			return;
-		}
-		auto column_index = colref.Binding().column_index.GetIndex();
-		for (auto &projection : projections) {
-			if (projection.projected_column_index != column_index) {
-				continue;
-			}
-			auto &key = info.partition_keys[projection.partition_key_index];
-			auto &partition_value = partition.values[projection.partition_key_index];
-			auto value = GlueTypes::PartitionValue(context, key, partition_value, colref.GetReturnType());
-			expr = make_uniq<BoundConstantExpression>(std::move(value));
-			return;
-		}
-		return;
-	}
-	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		ReplacePartitionColumnRefs(context, child, table_index, projections, info, partition);
-	});
-}
-
-//! The partitions among 'candidates' that no filter rules out, each filter evaluated with the partition's values in
-//! place of its partition columns. A filter that needs data columns is skipped. 'decided_filters' are those true of
-//! every partition kept.
-static vector<idx_t> PartitionsToRead(ClientContext &context, const HiveScanInfo &info,
-                                      const vector<GluePartitionInfo> &partitions, const vector<idx_t> &candidates,
-                                      TableIndex table_index, const vector<PartitionKeyProjection> &projections,
-                                      const vector<unique_ptr<Expression>> &filters,
-                                      unordered_set<idx_t> &pruning_filters, unordered_set<idx_t> &decided_filters) {
-	vector<idx_t> kept;
-	vector<idx_t> true_in_kept(filters.size(), 0);
-	for (auto partition_index : candidates) {
-		auto &partition = partitions[partition_index];
-		bool keep = true;
-		vector<idx_t> true_here;
-		for (idx_t filter_index = 0; filter_index < filters.size(); filter_index++) {
-			auto filter_copy = filters[filter_index]->Copy();
-			ReplacePartitionColumnRefs(context, filter_copy, table_index, projections, info, partition);
-			Value result;
-			if (!filter_copy->IsScalar() || !filter_copy->IsFoldable() ||
-			    !ExpressionExecutor::TryEvaluateScalar(context, *filter_copy, result)) {
-				// needs the data columns, can not decide here
-				continue;
-			}
-			if (result.IsNull() || !result.GetValue<bool>()) {
-				keep = false;
-				pruning_filters.insert(filter_index);
-				break;
-			}
-			true_here.push_back(filter_index);
-		}
-		if (keep) {
-			kept.push_back(partition_index);
-			for (auto filter_index : true_here) {
-				true_in_kept[filter_index]++;
-			}
-		}
-	}
-	for (idx_t filter_index = 0; filter_index < filters.size(); filter_index++) {
-		if (!kept.empty() && true_in_kept[filter_index] == kept.size()) {
-			decided_filters.insert(filter_index);
-		}
-	}
-	return kept;
-}
-
 //! Which projected columns ('column_ids' into 'column_names') are partition keys
 static vector<PartitionKeyProjection> PartitionKeyProjections(const HiveScanInfo &info,
                                                               const vector<column_t> &column_ids,
@@ -1597,13 +1561,22 @@ unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientConte
 	// before its directory is listed. Such a filter is then true of every row read and is removed, as DuckDB's own
 	// hive partitioning does: kept, the optimizer would cost it a second time (a range filter keeps a fifth of the
 	// rows the pruning already narrowed down).
-	// first use of the partitions: loaded here, with the filters known
-	auto candidates = hive_list.PartitionIndexes();
-	auto partitions = info.Partitions(context);
+	// first use of the partitions, loaded here with the filters known; the ones Glue can evaluate go with the request
 	unordered_set<idx_t> pruning_filters;
 	unordered_set<idx_t> decided_filters;
-	auto kept = PartitionsToRead(context, info, *partitions, *candidates, pushdown_info.table_index, projections,
-	                             filters, pruning_filters, decided_filters);
+	unordered_set<idx_t> glue_filters;
+	if (!info.PartitionsLoaded() && HivePartitionCache::FilterPushdownEnabled(context)) {
+		info.SetPartitionExpression(
+		    GluePartitionExpression(info, pushdown_info.table_index, projections, filters, glue_filters));
+	}
+	auto candidates = hive_list.PartitionIndexes();
+	auto partitions = info.Partitions(context);
+	if (info.PartitionsFiltered()) {
+		// the partitions Glue left out are not in the list, so the pruner cannot report the filters that pruned them
+		pruning_filters = std::move(glue_filters);
+	}
+	HivePartitionPruner pruner(context, info, *partitions, pushdown_info.table_index, projections);
+	auto partitions_to_read = pruner.PartitionsToRead(*candidates, filters, pruning_filters, decided_filters);
 	AddPruningFiltersToExtraInfo(pushdown_info.extra_info, filters, pruning_filters);
 	if (!pushdown_info.extra_info.total_files.IsValid()) {
 		pushdown_info.extra_info.file_filter_expressions = vector<unique_ptr<Expression>>();
@@ -1619,11 +1592,11 @@ unique_ptr<MultiFileList> HiveMultiFileReader::ComplexFilterPushdown(ClientConte
 	filters = std::move(remaining_filters);
 	// reported as files in EXPLAIN, but these are partitions: nothing has been listed yet
 	pushdown_info.extra_info.total_files = candidates->size();
-	pushdown_info.extra_info.filtered_files = kept.size();
-	if (kept.size() == candidates->size()) {
+	pushdown_info.extra_info.filtered_files = partitions_to_read.size();
+	if (partitions_to_read.size() == candidates->size()) {
 		return FileListWithPathFilters(hive_list, std::move(path_filters));
 	}
-	auto result = make_uniq<HiveMultiFileList>(context, scan_info, std::move(kept));
+	auto result = make_uniq<HiveMultiFileList>(context, scan_info, std::move(partitions_to_read));
 	result->SetPathFilters(std::move(path_filters));
 	return std::move(result);
 }

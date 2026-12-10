@@ -103,6 +103,51 @@ shared_ptr<const vector<GluePartitionInfo>> HivePartitionCache::Get(ClientContex
 	});
 }
 
+shared_ptr<const vector<GluePartitionInfo>> HivePartitionCache::GetFiltered(ClientContext &context,
+                                                                            const HiveScanInfo &scan,
+                                                                            const string &expression, bool &filtered) {
+	filtered = false;
+	auto &catalog = GetGlueCatalog(context, scan);
+	auto entry =
+	    query_cache.GetGlueTable(HiveQueryCache::TableKey(scan.catalog_name, scan.database_name, scan.table_name));
+	bool rejected = false;
+	{
+		annotated_lock_guard<annotated_mutex> guard(entry->lock);
+		if (!entry->partitions) {
+			auto transaction_cache = GlueTransactionCache::Of(context, catalog);
+			if (transaction_cache) {
+				entry->partitions = transaction_cache->CachedPartitions(scan.database_name, scan.table_name);
+			}
+		}
+		if (entry->partitions) {
+			// every partition is at hand already: it is the scan's pruning that selects them, not Glue
+			return entry->partitions;
+		}
+		if (entry->refused_expressions.find(expression) != entry->refused_expressions.end()) {
+			rejected = true;
+		} else {
+			auto &partitions = entry->filtered_partitions[expression];
+			if (!partitions) {
+				partitions = make_shared_ptr<const vector<GluePartitionInfo>>(GlueAPI::GetPartitions(
+				    context, catalog, scan.database_name, scan.table_name, expression, &rejected));
+				if (rejected) {
+					entry->filtered_partitions.erase(expression);
+					entry->refused_expressions.insert(expression);
+				}
+			}
+			if (!rejected) {
+				filtered = true;
+				return partitions;
+			}
+		}
+	}
+	// Glue cannot read the expression, so every partition instead: the filters are applied to their values anyway.
+	// Outside the lock above, which Get takes again for the same table. GetPartitions logged why
+	DUCKDB_LOG_WARNING(context, "Glue could not filter the partitions of '%s' with '%s', listing all", scan.Describe(),
+	                   expression);
+	return Get(context, scan);
+}
+
 void HivePartitionCache::RegisterScan(const shared_ptr<const HiveScanInfo> &scan) {
 	annotated_lock_guard<annotated_mutex> guard(prefetch_lock);
 	registered_scans.push_back(scan);
@@ -169,9 +214,17 @@ bool HivePartitionCache::PrefetchBatch(ClientContext &context, GlueCatalog &cata
 	return loaded == loads.size();
 }
 
+bool HivePartitionCache::FilterPushdownEnabled(ClientContext &context) {
+	Value setting;
+	if (!context.TryGetCurrentSetting("glue_partition_filter_pushdown", setting) || setting.IsNull()) {
+		DBConfig::GetConfig(context).TryGetCurrentSetting("glue_partition_filter_pushdown", setting);
+	}
+	return !setting.IsNull() && BooleanValue::Get(setting);
+}
+
 void HivePartitionCache::Prefetch(ClientContext &context, const vector<shared_ptr<const HiveScanInfo>> &scans) {
 	auto parallelism = GetIdxSetting(context, "glue_partition_load_parallelism");
-	if (parallelism <= 1) {
+	if (parallelism <= 1 || FilterPushdownEnabled(context)) {
 		return;
 	}
 	// per catalog, one scan of each table no cache holds
