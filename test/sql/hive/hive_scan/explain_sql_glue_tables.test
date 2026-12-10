@@ -140,8 +140,14 @@ EXPLAIN (SQL) SELECT * FROM my_datalake.default.es_records;
 sql	<REGEX>:.*SELECT\s+id,\s+amount,\s+'2016-05-15' AS dt\s+FROM "system"\.main\.read_avro\(.*\(hive_partitioning = CAST\(FALSE AS BOOLEAN\)\),\s*\("schema" = .*
 
 #---------------------------------------------------------------------------
-# the SQL reads what the scan reads
+# the SQL reads what the scan reads, whether the partition filters went to Glue
+# or the scan applied them itself
 #---------------------------------------------------------------------------
+foreach pushdown false true
+
+statement ok
+SET glue_partition_filter_pushdown = {pushdown};
+
 foreach mode none explain_sql_strict
 
 statement ok
@@ -211,6 +217,11 @@ statement ok
 RESET debug_verify_statement;
 
 endloop
+
+endloop
+
+statement ok
+RESET glue_partition_filter_pushdown;
 
 # a value an OpenCSVSerde table can not convert fails the query, unless use.null.for.invalid.data makes it NULL
 statement ok
@@ -293,6 +304,11 @@ EXPLAIN (SQL) SELECT id, "$path" FROM my_datalake.default.es_events WHERE n = 1;
 ----
 sql	<REGEX>:.*r\d+\."\$path".*FROM my_datalake\."?default"?\.es_events AS r\d+\(column0, column1, column2, column3, column4\)\s+WHERE \(r\d+\.column4 = CAST\(1 AS INTEGER\)\).*
 
+foreach pushdown false true
+
+statement ok
+SET glue_partition_filter_pushdown = {pushdown};
+
 foreach mode none explain_sql_strict
 
 statement ok
@@ -313,9 +329,148 @@ RESET debug_verify_statement;
 
 endloop
 
+endloop
+
+statement ok
+RESET glue_partition_filter_pushdown;
+
+#---------------------------------------------------------------------------
+# the same exports with the partition filters sent to Glue. The SQL is then
+# built from the partitions Glue returned rather than from the whole table, and
+# a filter Glue did not get has to be restated in it: explain_sql_strict runs
+# the exported SQL and compares the rows, so losing one would fail here
+#---------------------------------------------------------------------------
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+# only the partitions Glue matched are in the exported SQL: an OR of the two integer values, and a
+# range over them, leave out the partition whose value is NULL
+query II
+EXPLAIN (SQL) SELECT id FROM my_datalake.default.es_events WHERE n = 1 OR n = 2;
+----
+sql	<REGEX>:.*dt=2016-05-14/n=1/.*
+
+query II
+EXPLAIN (SQL) SELECT id FROM my_datalake.default.es_events WHERE n = 1 OR n = 2;
+----
+sql	<REGEX>:.*dt=2016-05-14/n=2/.*
+
+query II
+EXPLAIN (SQL) SELECT id FROM my_datalake.default.es_events WHERE n = 1 OR n = 2;
+----
+sql	<!REGEX>:.*n=__HIVE_DEFAULT_PARTITION__.*
+
+query II
+EXPLAIN (SQL) SELECT id FROM my_datalake.default.es_events WHERE n >= 1;
+----
+sql	<!REGEX>:.*n=__HIVE_DEFAULT_PARTITION__.*
+
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement = '{mode}';
+
+# an OR of two dates, and a range on the integer key: HiveScanToSQL writes one reader call per
+# partition Glue returned
+query I
+SELECT id FROM my_datalake.default.es_events
+WHERE dt = DATE '2016-05-14' OR dt = DATE '2016-05-15' ORDER BY id;
+----
+1
+2
+3
+
+query I
+SELECT id FROM my_datalake.default.es_events WHERE n >= 1 ORDER BY id;
+----
+1
+2
+
+# an AND whose second term Glue has no operator for: the term on dt goes, IS NOT NULL stays behind
+# and has to survive the export
+query I
+SELECT id FROM my_datalake.default.es_events
+WHERE dt = DATE '2016-05-14' AND n IS NOT NULL ORDER BY id;
+----
+1
+2
+
+# "$path" exports as the table rather than a reader call, so the re-run sends its own filters to
+# Glue again
+query II
+SELECT id, "$path" LIKE '%/es_events/dt=2016-05-14/n=1/%' FROM my_datalake.default.es_events
+WHERE n = 1;
+----
+1	true
+
+query II rowsort
+SELECT id, "$path" LIKE '%/es_events/dt=2016-05-14/%' FROM my_datalake.default.es_events
+WHERE dt = DATE '2016-05-14';
+----
+1	true
+2	true
+
+statement ok
+RESET debug_verify_statement;
+
+endloop
+
+statement ok
+RESET glue_partition_filter_pushdown;
+
 foreach table es_events es_text es_opencsv es_lines es_records es_bytes
 
 statement ok
 DROP TABLE my_datalake.default.{table};
 
 endloop
+
+#---------------------------------------------------------------------------
+# an expression Glue refuses: the scan falls back to the whole partition list,
+# and the export still reads only the rows the filter keeps.
+# scripts/glue_fault_proxy.py refuses every GetPartitions expression on a table
+# named fault_refused_expression*
+#---------------------------------------------------------------------------
+require-env GLUE_FAULT_ENDPOINT
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as es_fault (
+    TYPE glue,
+    ENDPOINT '{GLUE_FAULT_ENDPOINT}'
+);
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.fault_refused_expression_es;
+
+statement ok
+CREATE TABLE my_datalake.default.fault_refused_expression_es (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
+
+statement ok
+INSERT INTO my_datalake.default.fault_refused_expression_es VALUES (1, 'a'), (2, 'b');
+
+statement ok
+SET glue_partition_filter_pushdown = true;
+
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement = '{mode}';
+
+query I
+SELECT id FROM es_fault.default.fault_refused_expression_es WHERE dt = 'b';
+----
+2
+
+statement ok
+RESET debug_verify_statement;
+
+endloop
+
+statement ok
+RESET glue_partition_filter_pushdown;
+
+statement ok
+DETACH es_fault;
+
+statement ok
+DROP TABLE my_datalake.default.fault_refused_expression_es;

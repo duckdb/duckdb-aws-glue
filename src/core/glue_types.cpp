@@ -229,6 +229,17 @@ bool IsPlainHiveFieldName(const string &name) {
 
 } // namespace
 
+bool GlueTypes::IsGlueDate(date_t date) {
+	if (!date.IsFinite()) {
+		return false;
+	}
+	auto year = Date::ExtractYear(date);
+	if (year < 1 || year > 9999) {
+		return false;
+	}
+	return date < Date::FromDate(1582, 10, 5) || date > Date::FromDate(1582, 10, 24);
+}
+
 LogicalType GlueTypes::ToLogicalType(const string &glue_type) {
 	GlueTypeParser parser(glue_type);
 	return parser.Parse();

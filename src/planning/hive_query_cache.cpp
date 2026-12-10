@@ -156,8 +156,13 @@ shared_ptr<const vector<GluePartitionInfo>> FindTablePartitions(ClientContext &c
 	if (!entry) {
 		return nullptr;
 	}
+	auto expression = info.PartitionExpression();
 	annotated_lock_guard<annotated_mutex> guard(entry->lock);
-	return entry->partitions;
+	if (expression.empty()) {
+		return entry->partitions;
+	}
+	auto filtered = entry->filtered_partitions.find(expression);
+	return filtered == entry->filtered_partitions.end() ? nullptr : filtered->second;
 }
 
 } // namespace duckdb

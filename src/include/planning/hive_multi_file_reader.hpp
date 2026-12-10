@@ -38,6 +38,9 @@ struct HiveScanInfo : public TableFunctionInfo {
 	HiveJSONOptions json_options;
 	//! The partition keys, in order
 	vector<string> partition_keys;
+	//! The Glue type of each partition key ('string', 'int', 'date', ...), whose values Glue compares by it.
+	//! Empty for a hive_scan, which is given no Glue types
+	vector<string> partition_key_glue_types;
 	//! When set, the name of the secret every listed file is opened with, instead of the one that matches its path
 	string file_secret;
 	//! Numbers the scans of a query (HiveQueryCache::NextScanId), so the GlueScan log can tell them apart
@@ -93,8 +96,14 @@ struct HiveScanInfo : public TableFunctionInfo {
 	//! scan of the table in the query. Never replaced once set, so indexes into it stay valid
 	shared_ptr<const vector<GluePartitionInfo>> Partitions(ClientContext &context) const;
 	bool PartitionsLoaded() const;
+	//! Whether Glue returned only the partitions the partition expression matched
+	bool PartitionsFiltered() const;
 	void SetPartitions(vector<GluePartitionInfo> partitions_p);
 	void SetPartitions(shared_ptr<const vector<GluePartitionInfo>> partitions_p);
+	//! The GetPartitions Expression the fetch of this table's partitions makes, set at filter pushdown before any
+	//! fetch; empty when no filter could be written
+	void SetPartitionExpression(string expression) const;
+	string PartitionExpression() const;
 
 private:
 	string FootersCacheKey(bool path_filtered) const;
@@ -104,6 +113,10 @@ private:
 private:
 	mutable annotated_mutex partitions_lock;
 	mutable shared_ptr<const vector<GluePartitionInfo>> partitions DUCKDB_GUARDED_BY(partitions_lock);
+	mutable string partition_expression DUCKDB_GUARDED_BY(partitions_lock);
+
+	shared_ptr<const vector<GluePartitionInfo>> FetchPartitions(ClientContext &context) const
+	    DUCKDB_REQUIRES(partitions_lock);
 };
 
 //! The data files of a Hive table, listed lazily: nothing is listed until the scan asks for files, and the filters on
