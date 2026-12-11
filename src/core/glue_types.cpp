@@ -44,13 +44,17 @@ private:
 		pos++;
 	}
 
+	//! A character that ends a type name
+	static bool IsTypeDelimiter(char c) {
+		return c == '<' || c == '>' || c == ',' || c == ':' || c == '(' || c == ')';
+	}
+
 	//! Read a type name up to the next delimiter. Hive spells some names with spaces ('timestamp with time zone'), so
 	//! whitespace stays part of the name: runs collapse to one space and trailing whitespace is dropped
 	string ReadIdentifier() {
 		SkipWhitespace();
 		string result;
-		while (pos < input.size() && input[pos] != '<' && input[pos] != '>' && input[pos] != ',' && input[pos] != ':' &&
-		       input[pos] != '(' && input[pos] != ')') {
+		while (pos < input.size() && !IsTypeDelimiter(input[pos])) {
 			if (StringUtil::CharacterIsSpace(input[pos])) {
 				if (!result.empty() && result.back() != ' ') {
 					result += ' ';
