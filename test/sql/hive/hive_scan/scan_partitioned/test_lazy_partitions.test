@@ -58,7 +58,7 @@ DESCRIBE my_datalake.{GLUE_TEST_DB}.lp_orders;
 query II
 FROM glue_calls();
 ----
-GetTable	1
+GetTables	1
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -80,7 +80,7 @@ PREPARE lp_count AS SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.lp_orders WH
 query II
 FROM glue_calls();
 ----
-GetTable	1
+GetTables	1
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -93,7 +93,7 @@ Binder Error
 query II
 FROM glue_calls();
 ----
-GetTable	1
+GetTables	1
 
 # Planning a scan needs the partitions (pruning, cardinality): one fetch, made while the plan is built
 
@@ -107,7 +107,7 @@ query II
 FROM glue_calls();
 ----
 GetPartitions	1
-GetTable	1
+GetTables	1
 
 # Every scan of the table in a query shares one fetch, each with its own pruning
 statement ok
@@ -138,7 +138,7 @@ query II
 FROM glue_calls();
 ----
 GetPartitions	1
-GetTable	1
+GetTables	1
 
 query I
 EXECUTE lp_count('2016-05-14');

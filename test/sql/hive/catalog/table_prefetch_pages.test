@@ -1,0 +1,104 @@
+# name: test/sql/hive/catalog/table_prefetch_pages.test
+# description: The GetTables before binding reads one page: Glue pages a filtered listing through the whole database
+# group: [catalog]
+
+require httpfs
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+require-env GLUE_FAULT_ENDPOINT
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}'
+);
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS my_datalake.fault_paged_listing_tpp;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.fault_paged_listing_tpp.t1;
+
+statement ok
+CREATE TABLE my_datalake.fault_paged_listing_tpp.t1 AS SELECT 1 AS id;
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS my_datalake.fault_paged_listing_late_tpp;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.fault_paged_listing_late_tpp.t2;
+
+statement ok
+CREATE TABLE my_datalake.fault_paged_listing_late_tpp.t2 AS SELECT 2 AS id;
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as paged_dl (TYPE glue, ENDPOINT '{GLUE_FAULT_ENDPOINT}');
+
+statement ok
+SET redact_http_logs = false;
+
+statement ok
+CALL enable_logging('HTTP', storage := 'memory');
+
+query I
+SELECT id FROM paged_dl.fault_paged_listing_tpp.t1;
+----
+1
+
+query II
+SELECT
+    count(*) FILTER (WHERE request.headers['x-amz-target'] = 'AWSGlue.GetTables'),
+    count(*) FILTER (WHERE request.headers['x-amz-target'] = 'AWSGlue.GetTable')
+FROM duckdb_logs_parsed('HTTP');
+----
+1	0
+
+# a table that is not on the first page is looked up while binding
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT id FROM paged_dl.fault_paged_listing_late_tpp.t2;
+----
+2
+
+query II
+SELECT
+    count(*) FILTER (WHERE request.headers['x-amz-target'] = 'AWSGlue.GetTables'),
+    count(*) FILTER (WHERE request.headers['x-amz-target'] = 'AWSGlue.GetTable')
+FROM duckdb_logs_parsed('HTTP');
+----
+1	1
+
+# that database is larger than one page, so the attach no longer prefetches its tables
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT id FROM paged_dl.fault_paged_listing_late_tpp.t2;
+----
+2
+
+query II
+SELECT
+    count(*) FILTER (WHERE request.headers['x-amz-target'] = 'AWSGlue.GetTables'),
+    count(*) FILTER (WHERE request.headers['x-amz-target'] = 'AWSGlue.GetTable')
+FROM duckdb_logs_parsed('HTTP');
+----
+0	1
+
+statement ok
+DROP TABLE my_datalake.fault_paged_listing_tpp.t1;
+
+statement ok
+DROP SCHEMA my_datalake.fault_paged_listing_tpp;
+
+statement ok
+DROP TABLE my_datalake.fault_paged_listing_late_tpp.t2;
+
+statement ok
+DROP SCHEMA my_datalake.fault_paged_listing_late_tpp;

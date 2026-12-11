@@ -55,7 +55,7 @@ SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IS NOT NULL GROUP BY 1 ORDER BY 1;
 ----
 AWSGlue.GetPartitions	1
-AWSGlue.GetTable	1
+AWSGlue.GetTables	1
 
 statement ok
 DROP TABLE my_datalake.{GLUE_TEST_DB}.plancost;
@@ -96,7 +96,7 @@ SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IS NOT NULL GROUP BY 1 ORDER BY 1;
 ----
 AWSGlue.GetPartitions	1
-AWSGlue.GetTable	1
+AWSGlue.GetTables	1
 
 # Four scans of the table in one query, two pruned to one partition and two reading all twenty, share one sample:
 # a predicate changes how many partitions a scan reads, not what a file of the table holds
@@ -136,7 +136,7 @@ SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IS NOT NULL GROUP BY 1 ORDER BY 1;
 ----
 AWSGlue.GetPartitions	1
-AWSGlue.GetTable	1
+AWSGlue.GetTables	1
 
 # the next query asks again
 statement ok
@@ -152,7 +152,7 @@ SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IS NOT NULL GROUP BY 1 ORDER BY 1;
 ----
 AWSGlue.GetPartitions	1
-AWSGlue.GetTable	1
+AWSGlue.GetTables	1
 
 statement ok
 PRAGMA enable_optimizer;

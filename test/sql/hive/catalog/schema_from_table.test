@@ -50,7 +50,7 @@ query II
 SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IS NOT NULL GROUP BY 1 ORDER BY 1;
 ----
-AWSGlue.GetTable	1
+AWSGlue.GetTables	1
 
 # the database is a schema of the catalog from then on, without asking for it
 statement ok
