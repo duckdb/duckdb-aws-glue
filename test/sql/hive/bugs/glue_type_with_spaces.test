@@ -1,0 +1,35 @@
+# name: test/sql/hive/bugs/glue_type_with_spaces.test
+# description: Glue type names that Hive DDL spells with spaces ('timestamp with time zone') made the whole table unreadable
+# group: [bugs]
+
+require httpfs
+
+require parquet
+
+require glue
+
+require-env GLUE_CATALOG_ID
+
+require-env GLUE_TEST_DB
+
+statement ok
+attach '{GLUE_CATALOG_ID}' as my_datalake (
+    TYPE glue,
+    ENDPOINT '{GLUE_ENDPOINT}',
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}',
+    DEFAULT_SCHEMA '{GLUE_TEST_DB}'
+);
+
+# every spelling of the type, at the top level and nested, with extra whitespace and in upper case
+query II
+SELECT column_name, data_type FROM duckdb_columns()
+WHERE database_name = 'my_datalake' AND table_name = 'fixture_timestamp_with_time_zone'
+ORDER BY column_index;
+----
+id	INTEGER
+tz	TIMESTAMP WITH TIME ZONE
+tz_upper	TIMESTAMP WITH TIME ZONE
+tz_local	TIMESTAMP WITH TIME ZONE
+tz_short	TIMESTAMP WITH TIME ZONE
+tz_list	TIMESTAMP WITH TIME ZONE[]
+tz_struct	STRUCT("a b" TIMESTAMP WITH TIME ZONE, c INTEGER)
