@@ -48,7 +48,7 @@ statement ok
 CALL enable_logging('HTTP', storage := 'memory');
 
 # a fresh attach binding three tables of the database: the first lookup is direct, the rest come from one
-# GetTables page
+# GetTables page (query() binds its text without the statement prefetch, as a view's body is)
 statement ok con2
 attach '{GLUE_CATALOG_ID}' as dl2 (
     TYPE glue,
@@ -67,11 +67,11 @@ statement ok con2
 CALL truncate_duckdb_logs();
 
 query I con2
-SELECT count(*) FROM (
+SELECT count(*) FROM query('
     SELECT id FROM dl2.{GLUE_TEST_DB}.btl_t1
     UNION ALL SELECT id FROM dl2.{GLUE_TEST_DB}.btl_t2
     UNION ALL SELECT id FROM dl2.{GLUE_TEST_DB}.btl_t3
-);
+');
 ----
 3
 
@@ -97,8 +97,8 @@ SELECT glue_calls('GetTables') = 0 AND glue_calls('GetTable') = 1;
 ----
 true
 
-# a single-table query on a fresh attach must not enumerate the database: the attach's first
-# round-trip miss stays a direct lookup
+# a single-table query on a fresh attach must not enumerate the database: it stays one GetTable (the statement
+# prefetch's), with no page
 statement ok con4
 attach '{GLUE_CATALOG_ID}' as dl4 (
     TYPE glue,
@@ -120,6 +120,31 @@ query I con4
 SELECT id FROM dl4.{GLUE_TEST_DB}.btl_t1;
 ----
 1
+
+query I con4
+SELECT glue_calls('GetTables') = 0 AND glue_calls('GetTable') = 1;
+----
+true
+
+# after a direct lookup of the attach, a table the statement prefetch has cached needs no GetTables page
+statement ok con4
+SET glue_batch_table_lookup = false;
+
+query I con4
+SELECT id FROM dl4.{GLUE_TEST_DB}.btl_t2;
+----
+2
+
+statement ok con4
+RESET glue_batch_table_lookup;
+
+statement ok con4
+CALL truncate_duckdb_logs();
+
+query I con4
+SELECT id FROM dl4.{GLUE_TEST_DB}.btl_t3;
+----
+3
 
 query I con4
 SELECT glue_calls('GetTables') = 0 AND glue_calls('GetTable') = 1;
@@ -172,10 +197,10 @@ attach '{GLUE_CATALOG_ID}' as dl5 (
 
 # two lookups trigger the bulk fetch; the page also carries btl_t3 and btl_t4, never referenced by con5
 query I con5
-SELECT count(*) FROM (
+SELECT count(*) FROM query('
     SELECT id FROM dl5.{GLUE_TEST_DB}.btl_t1
     UNION ALL SELECT id FROM dl5.{GLUE_TEST_DB}.btl_t2
-);
+');
 ----
 2
 

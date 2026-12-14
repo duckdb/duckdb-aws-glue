@@ -54,6 +54,14 @@ struct GluePartitionLoad {
 	string expression;
 };
 
+//! One table of GlueAPI::GetTablesByName
+struct GlueTableLookup {
+	string database_name;
+	string table_name;
+	//! Null when Glue has no such table or the request failed
+	shared_ptr<const GlueTableInfo> table;
+};
+
 //! How a create call ended: the object exists afterwards either way, another client may have created it first
 enum class GlueCreateOutcome : uint8_t { CREATED, ALREADY_EXISTED };
 
@@ -86,6 +94,10 @@ public:
 	//! object of the response as JSON.
 	static bool GetTable(ClientContext &context, GlueCatalog &catalog, const string &database_name,
 	                     const string &table_name, GlueTableInfo &result, string *raw_json = nullptr);
+	//! GetTable of several tables, 'parallelism' at a time, each sent once (no SDK retries); a missing table or a
+	//! failed request leaves its 'table' null. Returns the first throttling error, after which no more are sent.
+	static ErrorData GetTablesByName(ClientContext &context, GlueCatalog &catalog, vector<GlueTableLookup> &tables,
+	                                 idx_t parallelism);
 
 	//! Create a database
 	static GlueCreateOutcome CreateDatabase(ClientContext &context, GlueCatalog &catalog,

@@ -6,6 +6,7 @@ add_library_unity(
   glue_file_credentials.cpp
   glue_schema_entry.cpp
   glue_schema_set.cpp
+  glue_statement_prefetch.cpp
   glue_table.cpp
   glue_table_set.cpp
   glue_table_prefetch.cpp

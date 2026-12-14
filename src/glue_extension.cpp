@@ -20,10 +20,12 @@
 #include "api/glue_request_metrics.hpp"
 #include "core/glue_log_types.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 #include <aws/core/Aws.h>
 #include <mutex>
 #include "catalog/glue_catalog.hpp"
+#include "catalog/glue_statement_prefetch.hpp"
 #include "catalog/glue_transaction_manager.hpp"
 
 namespace duckdb {
@@ -133,10 +135,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::VARCHAR, Value("transaction"));
 
 	config.AddExtensionOption("glue_batch_table_lookup",
-	                          "After the first table of a database is looked up one at a time, fetch one GetTables "
-	                          "page of the database into the metadata cache instead of a GetTable per table; larger "
-	                          "databases keep per-table lookups for the remainder. Default true.",
+	                          "Look up the Glue tables a statement names at the same time before it is bound "
+	                          "(glue_prefetch_tables_parallelism). After the first table of a database is looked up "
+	                          "one at a time, fetch one GetTables page of the database into the metadata cache "
+	                          "instead of a GetTable per table; larger databases keep per-table lookups for the "
+	                          "remainder. Default true.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("glue_prefetch_tables_parallelism",
+	                          "How many of a statement's Glue tables to look up at the same time before it is bound "
+	                          "(glue_batch_table_lookup). 0 and 1 look them up one after another. At most 32. "
+	                          "Default 8.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(8));
 
 	config.AddExtensionOption(
 	    "glue_cache_listings",
@@ -231,6 +240,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	OptimizerExtension::Register(config, HiveLimitBoundScans());
 	// ATTACH '<catalog id>' (TYPE GLUE)
 	StorageExtension::Register(config, "glue", make_shared_ptr<GlueStorageExtension>());
+	PlannerExtension table_prefetch;
+	table_prefetch.pre_bind_function = GlueStatementPrefetch::PreBind;
+	PlannerExtension::Register(config, std::move(table_prefetch));
 
 	loader.RegisterFunction(GetGlueGetTableResponseFunction());
 	loader.RegisterFunction(GetGlueGetDatabaseResponseFunction());

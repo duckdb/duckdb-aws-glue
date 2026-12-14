@@ -1,0 +1,52 @@
+# name: benchmark/explain_tables_fresh_attach.benchmark
+# description: plan (EXPLAIN) a SELECT of 8 tables whose GetTable and GetTables take 100 ms each, in the local Glue (moto) through the fault proxy, on a fresh attach each run (glue_prefetch_tables_parallelism looks the tables up together before binding)
+# group: [explain_tables_benchmarks]
+
+# The first statement of an attach: without the lookups before binding, the tables cost a GetTable and a GetTables
+# page. The statement is inline, not in query(): the text of query() is bound without the lookups made before binding.
+
+name Plan a SELECT of 8 slow tables on a fresh attach
+group explain_tables_benchmarks
+subgroup explain_tables_fresh_attach
+
+require httpfs
+
+require glue
+
+load
+CREATE SECRET (
+    TYPE S3,
+    KEY_ID 'minio',
+    SECRET 'minio123',
+    REGION 'us-east-1',
+    ENDPOINT 'localhost:9100',
+    USE_SSL false,
+    URL_STYLE 'path'
+);
+ATTACH '123456789012' AS my_datalake (
+    TYPE glue,
+    ENDPOINT 'http://localhost:5556',
+    DEFAULT_LOCATION 's3://glue-test/warehouse/benchmark'
+);
+CREATE SCHEMA IF NOT EXISTS my_datalake.fault_slow_tables_fresh;
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t00 (id INTEGER);
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t01 (id INTEGER);
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t02 (id INTEGER);
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t03 (id INTEGER);
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t04 (id INTEGER);
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t05 (id INTEGER);
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t06 (id INTEGER);
+CREATE TABLE IF NOT EXISTS my_datalake.fault_slow_tables_fresh.t07 (id INTEGER);
+
+run
+DETACH DATABASE IF EXISTS my_datalake;
+ATTACH '123456789012' AS my_datalake (TYPE glue, ENDPOINT 'http://localhost:5556');
+EXPLAIN SELECT * FROM
+    my_datalake.fault_slow_tables_fresh.t00,
+    my_datalake.fault_slow_tables_fresh.t01,
+    my_datalake.fault_slow_tables_fresh.t02,
+    my_datalake.fault_slow_tables_fresh.t03,
+    my_datalake.fault_slow_tables_fresh.t04,
+    my_datalake.fault_slow_tables_fresh.t05,
+    my_datalake.fault_slow_tables_fresh.t06,
+    my_datalake.fault_slow_tables_fresh.t07;

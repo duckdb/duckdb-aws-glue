@@ -31,4 +31,17 @@ private:
 	std::shared_ptr<Aws::Client::RetryStrategy> strategy;
 };
 
+//! While one is alive, GlueRetryStrategy retries none of this thread's requests: each is sent once. The SDK has no
+//! retry setting per request, and the client is shared.
+class GlueNoRetryScope {
+public:
+	GlueNoRetryScope();
+	~GlueNoRetryScope();
+
+	static bool Active();
+
+private:
+	bool previous;
+};
+
 } // namespace duckdb

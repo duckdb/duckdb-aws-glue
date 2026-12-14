@@ -14,7 +14,8 @@ BatchCreatePartition on a fault_partition_elsewhere* database is preceded by ano
 partitions at '<location>_by_another_client', so that each is refused with AlreadyExistsException while its files are
 not where Glue points. A BatchCreatePartition on a fault_noncanonical_values* database registers each value with a
 leading '0', as another engine may spell an integer ('01' for 1). A GetTables on a fault_slow_listing* database is
-forwarded only after SLOW_LISTING_SECONDS, as AWS Glue takes a while. A BatchDeletePartition on a fault_partition_dropped*
+forwarded only after SLOW_LISTING_SECONDS, as AWS Glue takes a while, and a GetTable or GetTables on a
+fault_slow_tables* database after SLOW_TABLES_SECONDS. A BatchDeletePartition on a fault_partition_dropped*
 database is preceded by another client's drop of the same partitions, so that Glue reports each as
 EntityNotFoundException. A BatchCreatePartition on a fault_slow_partitions* database is forwarded only after
 SLOW_PARTITIONS_SECONDS, so a statement timeout lands while partitions are registered; one on a
@@ -54,6 +55,9 @@ SLOW_PARTITIONS_SECONDS = 4
 # GetTables on a database with this prefix is forwarded after a delay
 SLOW_LISTING_PREFIX = "fault_slow_listing"
 SLOW_LISTING_SECONDS = 0.1
+# GetTable and GetTables on a database with this prefix are forwarded after a delay, as each is a round trip to Glue
+SLOW_TABLES_PREFIX = "fault_slow_tables"
+SLOW_TABLES_SECONDS = 0.1
 # BatchCreatePartition on a database with this prefix finds its table recreated by another client, and then fails
 RECREATED_PREFIX = "fault_recreated_during_write"
 # BatchCreatePartition on a database with this prefix races another client registering the partitions elsewhere
@@ -141,6 +145,10 @@ def is_slow_listing(target, database):
     return target == "AWSGlue.GetTables" and database.startswith(SLOW_LISTING_PREFIX)
 
 
+def is_slow_table_lookup(target, database):
+    return target in ("AWSGlue.GetTable", "AWSGlue.GetTables") and database.startswith(SLOW_TABLES_PREFIX)
+
+
 def is_recreated_during_write(target, database):
     return target == "AWSGlue.BatchCreatePartition" and database.startswith(RECREATED_PREFIX)
 
@@ -204,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(SLOW_PARTITIONS_SECONDS)
         if is_slow_listing(target, database):
             time.sleep(SLOW_LISTING_SECONDS)
+        if is_slow_table_lookup(target, database):
+            time.sleep(SLOW_TABLES_SECONDS)
         if is_recreated_during_write(target, database):
             self.recreate_as_other_client(database, request["TableName"])
             self.reply_error("InternalServiceException")

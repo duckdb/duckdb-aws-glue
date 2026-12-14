@@ -12,6 +12,20 @@
 
 namespace duckdb {
 
+static thread_local bool no_glue_retries = false;
+
+GlueNoRetryScope::GlueNoRetryScope() : previous(no_glue_retries) {
+	no_glue_retries = true;
+}
+
+GlueNoRetryScope::~GlueNoRetryScope() {
+	no_glue_retries = previous;
+}
+
+bool GlueNoRetryScope::Active() {
+	return no_glue_retries;
+}
+
 GlueRetryStrategy::GlueRetryStrategy(std::shared_ptr<Aws::Client::RetryStrategy> strategy_p)
     : strategy(std::move(strategy_p)) {
 }
@@ -38,6 +52,10 @@ void GlueRetryStrategy::ReportRetry(const Aws::Client::AWSError<Aws::Client::Cor
 
 bool GlueRetryStrategy::ShouldRetry(const Aws::Client::AWSError<Aws::Client::CoreErrors> &error,
                                     long attempted_retries) const {
+	// before the wrapped strategy, which may take a retry from its quota
+	if (GlueNoRetryScope::Active()) {
+		return false;
+	}
 	auto retry = strategy->ShouldRetry(error, attempted_retries);
 	if (retry) {
 		ReportRetry(error, attempted_retries);

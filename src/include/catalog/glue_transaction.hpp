@@ -60,6 +60,10 @@ public:
 		}
 		return Resolve(*entry, load);
 	}
+	//! Whether the table's definition is cached; never loads
+	bool HasTable(const string &database_name, const string &table_name) {
+		return GetTable(database_name, table_name, [] { return shared_ptr<const GlueTableInfo>(); }) != nullptr;
+	}
 	shared_ptr<const vector<GluePartitionInfo>>
 	GetPartitions(const string &database_name, const string &table_name,
 	              const std::function<shared_ptr<const vector<GluePartitionInfo>>()> &load) {

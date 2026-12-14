@@ -53,12 +53,13 @@ SELECT id FROM throttled_dl.fault_throttled_gpr.t;
 statement ok
 SET enable_profiling = 'no_output';
 
-# the throttled GetTable is one retry and two requests; the unpartitioned table needs nothing else
+# the GetTable sent before binding is throttled and not retried; binding's GetTable is one retry and two requests.
+# The unpartitioned table needs nothing else
 query III
 SELECT (j::VARIANT).glue.retries::UBIGINT, (j::VARIANT).glue.requests::UBIGINT, (j::VARIANT).glue.request_time::DOUBLE > 0
 FROM read_json_objects('{TEST_DIR}/glue_throttled_profile.json') t(j);
 ----
-1	2	true
+1	3	true
 
 # the same through the AWS SDK's own HTTP client
 statement ok
@@ -82,12 +83,13 @@ query III
 SELECT (j::VARIANT).glue.retries::UBIGINT, (j::VARIANT).glue.requests::UBIGINT, (j::VARIANT).glue.request_time::DOUBLE > 0
 FROM read_json_objects('{TEST_DIR}/glue_throttled_sdk_profile.json') t(j);
 ----
-1	2	true
+1	3	true
 
 statement ok
 RESET glue_network_calls_via_duckdb;
 
-# retries on worker threads: 2 attempts for the GetTable and 2 for each of the 4 GetPartitions segments
+# retries on worker threads: the GetTable before binding, 2 attempts for binding's and 2 for each of the 4
+# GetPartitions segments
 statement ok
 CREATE TABLE my_datalake.fault_throttled_gpr.p (id INTEGER, dt VARCHAR) PARTITIONED BY (dt);
 
@@ -118,7 +120,7 @@ query III
 SELECT (j::VARIANT).glue.retries::UBIGINT, (j::VARIANT).glue.requests::UBIGINT, (j::VARIANT).glue.request_time::DOUBLE > 0
 FROM read_json_objects('{TEST_DIR}/glue_throttled_segments_profile.json') t(j);
 ----
-5	10	true
+5	11	true
 
 statement ok
 DETACH throttled_dl;

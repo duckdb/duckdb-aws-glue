@@ -363,6 +363,16 @@ inside those partitions are listed at each scan. So a partition added outside th
 a file added to an existing partition is seen by the next query (the scans of one query share a listing) — or, under
 `glue_cache_listings`, after the next cache clear.
 
+Before a statement is bound, the Glue tables it names are looked up at the same time, with the `GetTable` binding
+would send, `glue_prefetch_tables_parallelism` at a time (8 by default, at most 32; 0 and 1 look them up one after
+another), so binding finds them in the cache (`glue_batch_table_lookup`, default true). Binding still looks up, as
+before, names with characters other than letters, digits and `_` (names are lower-cased first), the `catalog.table`
+form, tables behind views, and the tables of statements other than `SELECT`, `INSERT`, `CREATE TABLE ... AS` and
+`EXPLAIN`. A missing table, one found only in a later Glue database of the search path, and a failed or refused
+`GetTable` are not cached: binding asks Glue again and reports the error as before, so each costs one extra `GetTable`.
+These lookups are sent once, without the SDK's retries, and the first one Glue throttles stops the others: binding looks
+up the rest, with the retries.
+
 With `SET glue_metadata_cache_scope = 'connection'` the cache also serves the connection's later transactions. It is
 per connection — two connections never share one — so another connection's write stays unseen until something clears
 this connection's cache: a write through it, a rollback, or DETACH.
