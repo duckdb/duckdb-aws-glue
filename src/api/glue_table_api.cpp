@@ -1,9 +1,11 @@
 #include "api/glue_api_util.hpp"
 #include "api/glue_http_client.hpp"
 #include "api/glue_request_metrics.hpp"
+#include "api/glue_retry_strategy.hpp"
 #include "catalog/glue_transaction.hpp"
 
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -26,7 +28,7 @@ namespace duckdb {
 
 static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientContext &context, GlueCatalog &catalog,
                                          const string &database_name, bool single_page, optional_ptr<bool> has_more,
-                                         bool throw_if_denied, const string &expression = string()) {
+                                         bool throw_if_denied) {
 	vector<GlueTableInfo> result;
 	if (has_more) {
 		*has_more = false;
@@ -36,9 +38,6 @@ static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientCo
 		Aws::Glue::Model::GetTablesRequest request;
 		SetCatalogId(request, catalog);
 		request.SetDatabaseName(database_name);
-		if (!expression.empty()) {
-			request.SetExpression(expression);
-		}
 		if (!next_token.empty()) {
 			request.SetNextToken(next_token);
 		}
@@ -72,11 +71,10 @@ static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientCo
 }
 
 vector<GlueTableInfo> GlueAPI::GetTables(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-                                         bool single_page, optional_ptr<bool> has_more, bool throw_if_denied,
-                                         const string &expression) {
+                                         bool single_page, optional_ptr<bool> has_more, bool throw_if_denied) {
 	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
-	return FetchTables(*client, context, catalog, database_name, single_page, has_more, throw_if_denied, expression);
+	return FetchTables(*client, context, catalog, database_name, single_page, has_more, throw_if_denied);
 }
 
 class FetchDatabaseTablesTask : public BaseExecutorTask {
@@ -165,15 +163,13 @@ bool GlueAPI::GetAnyTableName(ClientContext &context, GlueCatalog &catalog, cons
 	return false;
 }
 
-bool GlueAPI::GetTable(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+static bool FetchTable(Aws::Glue::GlueClient &client, GlueCatalog &catalog, const string &database_name,
                        const string &table_name, GlueTableInfo &result, string *raw_json) {
-	GlueCallScope call_scope(context);
-	auto client = GetClient(context, catalog);
 	Aws::Glue::Model::GetTableRequest request;
 	SetCatalogId(request, catalog);
 	request.SetDatabaseName(database_name);
 	request.SetName(table_name);
-	auto outcome = client->GetTable(request);
+	auto outcome = client.GetTable(request);
 	if (!outcome.IsSuccess()) {
 		if (IsEntityNotFound(outcome)) {
 			return false;
@@ -186,6 +182,89 @@ bool GlueAPI::GetTable(ClientContext &context, GlueCatalog &catalog, const strin
 		*raw_json = ToStdString(table.Jsonize().View().WriteReadable());
 	}
 	return true;
+}
+
+bool GlueAPI::GetTable(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+                       const string &table_name, GlueTableInfo &result, string *raw_json) {
+	GlueCallScope call_scope(context);
+	auto client = GetClient(context, catalog);
+	return FetchTable(*client, catalog, database_name, table_name, result, raw_json);
+}
+
+//! The lookups of one GlueAPI::GetTablesByName, shared by its tasks
+struct FetchTablesState {
+	FetchTablesState(Aws::Glue::GlueClient &client, GlueCatalog &catalog, vector<GlueTableLookup> &tables)
+	    : client(client), catalog(catalog), tables(tables), next(0), throttled(false) {
+	}
+
+	Aws::Glue::GlueClient &client;
+	GlueCatalog &catalog;
+	vector<GlueTableLookup> &tables;
+	atomic<idx_t> next;
+	//! Set at the first throttled request: the lookups not sent yet are not sent
+	atomic<bool> throttled;
+	mutex lock;
+	ErrorData throttle_error;
+};
+
+class FetchTableTask : public BaseExecutorTask {
+public:
+	FetchTableTask(TaskExecutor &executor, ClientContext &context, FetchTablesState &state)
+	    : BaseExecutorTask(executor), context(context), state(state) {
+	}
+
+	void ExecuteTask() override {
+		GlueCallScope call_scope(context);
+		// each request is sent once: binding sends a failed one again, with the SDK's retries
+		GlueNoRetryScope no_retries;
+		while (!context.IsInterrupted() && !state.throttled) {
+			auto index = state.next++;
+			if (index >= state.tables.size()) {
+				return;
+			}
+			auto &lookup = state.tables[index];
+			try {
+				GlueTableInfo table;
+				if (FetchTable(state.client, state.catalog, lookup.database_name, lookup.table_name, table, nullptr)) {
+					lookup.table = make_shared_ptr<const GlueTableInfo>(std::move(table));
+				}
+			} catch (const GlueException &ex) {
+				// binding looks the table up again and reports the error there
+				if (ex.throttled) {
+					lock_guard<mutex> guard(state.lock);
+					if (!state.throttled) {
+						state.throttle_error = ErrorData(ex);
+						state.throttled = true;
+					}
+				}
+			}
+		}
+	}
+	string TaskType() const override {
+		return "FetchTableTask";
+	}
+
+private:
+	ClientContext &context;
+	FetchTablesState &state;
+};
+
+ErrorData GlueAPI::GetTablesByName(ClientContext &context, GlueCatalog &catalog, vector<GlueTableLookup> &tables,
+                                   idx_t parallelism) {
+	if (tables.empty()) {
+		return ErrorData();
+	}
+	GlueCallScope call_scope(context);
+	auto client = GetClient(context, catalog);
+	FetchTablesState state(*client, catalog, tables);
+	TaskExecutor executor(context, TaskSchedulerType::ASYNC);
+	auto tasks = MinValue<idx_t>(MaxValue<idx_t>(parallelism, 1), tables.size());
+	for (idx_t i = 0; i < tasks; i++) {
+		executor.ScheduleTask(make_uniq<FetchTableTask>(executor, context, state));
+	}
+	executor.WorkOnTasks();
+	context.BlockingInterruptCheck();
+	return std::move(state.throttle_error);
 }
 
 GlueCreateOutcome GlueAPI::CreateHiveTable(ClientContext &context, GlueCatalog &catalog, const GlueTableInfo &table) {

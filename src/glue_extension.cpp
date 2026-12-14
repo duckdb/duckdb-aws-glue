@@ -135,10 +135,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::VARCHAR, Value("transaction"));
 
 	config.AddExtensionOption("glue_batch_table_lookup",
-	                          "Fetch the tables a statement names with one GetTables per database before binding, "
-	                          "and later misses of a database from one GetTables page, instead of a GetTable per "
-	                          "table. Default true.",
+	                          "Look up the Glue tables a statement names at the same time before it is bound "
+	                          "(glue_prefetch_tables_parallelism). After the first table of a database is looked up "
+	                          "one at a time, fetch one GetTables page of the database into the metadata cache "
+	                          "instead of a GetTable per table; larger databases keep per-table lookups for the "
+	                          "remainder. Default true.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("glue_prefetch_tables_parallelism",
+	                          "How many of a statement's Glue tables to look up at the same time before it is bound "
+	                          "(glue_batch_table_lookup). 0 and 1 look them up one after another. At most 32. "
+	                          "Default 8.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(8));
 
 	config.AddExtensionOption(
 	    "glue_cache_listings",

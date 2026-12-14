@@ -50,7 +50,7 @@ query II
 SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IS NOT NULL GROUP BY 1 ORDER BY 1;
 ----
-AWSGlue.GetTables	1
+AWSGlue.GetTable	1
 
 # the database is a schema of the catalog from then on, without asking for it
 statement ok
@@ -67,7 +67,8 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.headers['x-amz-tar
 0
 
 # a missing table and a missing database fail as before: GetDatabase tells them apart. The binder looks the table up
-# twice; for a missing database both lookups ask for the table first
+# twice; for a missing database both lookups ask for the table first. The statement prefetch asks once more before
+# binding, since it caches no missing table
 statement ok
 attach '{GLUE_CATALOG_ID}' as sft_two (TYPE glue, ENDPOINT '{GLUE_ENDPOINT}', DEFAULT_SCHEMA '{GLUE_TEST_DB}');
 
@@ -84,7 +85,7 @@ SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IN ('AWSGlue.GetTable', 'AWSGlue.GetDatabase') GROUP BY 1 ORDER BY 1;
 ----
 AWSGlue.GetDatabase	1
-AWSGlue.GetTable	2
+AWSGlue.GetTable	3
 
 statement ok
 CALL truncate_duckdb_logs();
@@ -99,7 +100,7 @@ SELECT request.headers['x-amz-target'], count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['x-amz-target'] IN ('AWSGlue.GetTable', 'AWSGlue.GetDatabase') GROUP BY 1 ORDER BY 1;
 ----
 AWSGlue.GetDatabase	2
-AWSGlue.GetTable	2
+AWSGlue.GetTable	3
 
 # a database made a schema from its name alone is asked for once a new table needs its LocationUri
 statement ok

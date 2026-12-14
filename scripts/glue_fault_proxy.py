@@ -14,17 +14,15 @@ BatchCreatePartition on a fault_partition_elsewhere* database is preceded by ano
 partitions at '<location>_by_another_client', so that each is refused with AlreadyExistsException while its files are
 not where Glue points. A BatchCreatePartition on a fault_noncanonical_values* database registers each value with a
 leading '0', as another engine may spell an integer ('01' for 1). A GetTables on a fault_slow_listing* database is
-forwarded only after SLOW_LISTING_SECONDS, as AWS Glue takes a while. A BatchDeletePartition on a fault_partition_dropped*
+forwarded only after SLOW_LISTING_SECONDS, as AWS Glue takes a while, and a GetTable or GetTables on a
+fault_slow_tables* database after SLOW_TABLES_SECONDS. A BatchDeletePartition on a fault_partition_dropped*
 database is preceded by another client's drop of the same partitions, so that Glue reports each as
 EntityNotFoundException. A BatchCreatePartition on a fault_slow_partitions* database is forwarded only after
 SLOW_PARTITIONS_SECONDS, so a statement timeout lands while partitions are registered; one on a
 fault_recreated_during_write* database finds the table dropped and created again by another client, and then fails
 with InternalServiceException, so the write that registers them fails with a table that is no longer its own. A
 request on a fault_throttled* database is answered with ThrottlingException on its first attempt (the SDK's
-amz-sdk-request header) and forwarded when the SDK retries it. A GetTables with an Expression on a fault_paged_listing*
-database is answered with a NextToken, and its next page holds no tables, as AWS Glue filters a database's tables page
-by page; on a fault_paged_listing_late* database its first page holds none either, as for tables that sort onto a later
-page."""
+amz-sdk-request header) and forwarded when the SDK retries it."""
 
 import argparse
 import http.client
@@ -57,10 +55,9 @@ SLOW_PARTITIONS_SECONDS = 4
 # GetTables on a database with this prefix is forwarded after a delay
 SLOW_LISTING_PREFIX = "fault_slow_listing"
 SLOW_LISTING_SECONDS = 0.1
-# a filtered GetTables on a database with this prefix gets one more, empty page, as AWS Glue gives
-PAGED_LISTING_PREFIX = "fault_paged_listing"
-# ... and on one with this prefix, its first page is empty too
-PAGED_LATE_PREFIX = "fault_paged_listing_late"
+# GetTable and GetTables on a database with this prefix are forwarded after a delay, as each is a round trip to Glue
+SLOW_TABLES_PREFIX = "fault_slow_tables"
+SLOW_TABLES_SECONDS = 0.1
 # BatchCreatePartition on a database with this prefix finds its table recreated by another client, and then fails
 RECREATED_PREFIX = "fault_recreated_during_write"
 # BatchCreatePartition on a database with this prefix races another client registering the partitions elsewhere
@@ -105,19 +102,6 @@ def without_denied_tables(data):
     return json.dumps(result).encode()
 
 
-def is_paged_listing(target, database, request):
-    return target == "AWSGlue.GetTables" and database.startswith(PAGED_LISTING_PREFIX) and "Expression" in request
-
-
-def as_next_page(data, request, database):
-    result = json.loads(data)
-    if "NextToken" in request or database.startswith(PAGED_LATE_PREFIX):
-        result["TableList"] = []
-    if "NextToken" not in request:
-        result["NextToken"] = "next-page"
-    return json.dumps(result).encode()
-
-
 def is_raced_create(target, database):
     return target in ("AWSGlue.CreateDatabase", "AWSGlue.CreateTable") and database.startswith(RACED_CREATE_PREFIX)
 
@@ -159,6 +143,10 @@ def is_slow_partitions(target, database):
 
 def is_slow_listing(target, database):
     return target == "AWSGlue.GetTables" and database.startswith(SLOW_LISTING_PREFIX)
+
+
+def is_slow_table_lookup(target, database):
+    return target in ("AWSGlue.GetTable", "AWSGlue.GetTables") and database.startswith(SLOW_TABLES_PREFIX)
 
 
 def is_recreated_during_write(target, database):
@@ -224,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(SLOW_PARTITIONS_SECONDS)
         if is_slow_listing(target, database):
             time.sleep(SLOW_LISTING_SECONDS)
+        if is_slow_table_lookup(target, database):
+            time.sleep(SLOW_TABLES_SECONDS)
         if is_recreated_during_write(target, database):
             self.recreate_as_other_client(database, request["TableName"])
             self.reply_error("InternalServiceException")
@@ -253,8 +243,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if target == "AWSGlue.GetTables" and status == 200:
             data = without_denied_tables(data)
-        if is_paged_listing(target, database, request) and status == 200:
-            data = as_next_page(data, request, database)
         self.reply(status, headers, data)
 
     def forward(self, target, body):

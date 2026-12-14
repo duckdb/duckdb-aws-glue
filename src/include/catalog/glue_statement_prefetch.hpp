@@ -4,7 +4,7 @@ namespace duckdb {
 class SQLStatement;
 struct PlannerExtensionInput;
 
-//! Before binding, fetches a statement's Glue tables with one GetTables per database
+//! Before binding, looks a statement's Glue tables up with GetTable calls running at the same time
 struct GlueStatementPrefetch {
 	static void PreBind(PlannerExtensionInput &input, SQLStatement &statement);
 };
