@@ -141,7 +141,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(
 	    "glue_cache_listings",
 	    "Keep the S3 listing of a Glue table's directory for later statements of the connection "
-	    "(within one statement every scan and the cardinality sample share a listing already). "
+	    "(within one statement every scan and the cardinality sample share a listing already), and the rows "
+	    "counted in a csv or json file for the cardinality estimate, by its listed size, modification time and etag. "
 	    "Kept like the metadata cache (glue_metadata_cache_scope) and cleared by the same writes; "
 	    "files added any other way (another writer, COPY TO the table location) are not seen "
 	    "until then. Files removed any other way (compaction, an overwrite, dropping and recreating "

@@ -147,6 +147,8 @@ public:
 	ClientContext &Context() const {
 		return client_context;
 	}
+	//! glue_cache_listings applies to this scan
+	bool CachesListings() const;
 	FileExpandResult GetExpandResult() const override;
 	//! Prune on the table filters pushed in when the scan starts
 	unique_ptr<MultiFileList> DynamicFilterPushdown(MultiFileDynamicPushdownInfo &info) const override;

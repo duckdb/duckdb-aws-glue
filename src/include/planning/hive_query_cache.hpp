@@ -112,7 +112,10 @@ private:
 //! The partitions of the table of 'info' if a scan fetched them in this query (HivePartitionCache), else null:
 //! Glue is not asked
 shared_ptr<const vector<GluePartitionInfo>> FindTablePartitions(ClientContext &context, const HiveScanInfo &info);
-//! Drop the connection's cached directory listings
+//! Drop the connection's cached directory listings and file row counts
 void ClearHiveListingCache(ClientContext &context);
+//! Rows counted in a csv or json file, kept and cleared with the connection's listings (glue_cache_listings)
+optional_idx FindCachedFileRows(ClientContext &context, const string &key);
+void CacheFileRows(ClientContext &context, const string &key, idx_t rows);
 
 } // namespace duckdb
