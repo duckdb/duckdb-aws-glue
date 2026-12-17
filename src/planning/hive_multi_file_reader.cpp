@@ -832,6 +832,10 @@ MultiFileCount HiveMultiFileList::GetFileCount(idx_t min_exact_count) const {
 	return MultiFileCount(expanded_files.size() + remaining, FileExpansionType::NOT_ALL_FILES_KNOWN);
 }
 
+bool HiveMultiFileList::CachesListings() const {
+	return CacheListings(client_context, *scan_info);
+}
+
 vector<OpenFileInfo> HiveMultiFileList::ListSampleDirectory() const {
 	lock_guard<mutex> lck(lock);
 	PlanListings();

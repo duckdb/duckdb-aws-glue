@@ -162,6 +162,44 @@ static optional_idx RowsInFile(ClientContext &context, const MultiFileBindData &
 	return optional_idx();
 }
 
+//! Empty when the listing gave no size, modification time or etag, which tell a rewritten file from the one counted
+static string FileRowsKey(const HiveScanInfo &info, const OpenFileInfo &file) {
+	if (!file.extended_info) {
+		return string();
+	}
+	auto key = file.path;
+	for (auto &name : {"file_size", "last_modified", "etag"}) {
+		auto entry = file.extended_info->options.find(name);
+		if (entry == file.extended_info->options.end() || entry->second.IsNull()) {
+			return string();
+		}
+		key += "\x1f" + entry->second.ToString();
+	}
+	return key + "\x1f" + HiveFileFormatToString(info.file_format) + "\x1f" + to_string(info.csv_options.skip_lines);
+}
+
+//! A csv or json file's count is kept with the connection's listings (glue_cache_listings)
+static optional_idx MeasuredFileRows(ClientContext &context, const MultiFileBindData &bind_data,
+                                     const HiveMultiFileList &files, const OpenFileInfo &file) {
+	auto &info = files.ScanInfo();
+	string key;
+	if ((info.file_format == HiveFileFormat::CSV || info.file_format == HiveFileFormat::JSON) &&
+	    files.CachesListings()) {
+		key = FileRowsKey(info, file);
+		if (!key.empty()) {
+			auto rows = FindCachedFileRows(context, key);
+			if (rows.IsValid()) {
+				return rows;
+			}
+		}
+	}
+	auto rows = RowsInFile(context, bind_data, info, file);
+	if (!key.empty() && rows.IsValid()) {
+		CacheFileRows(context, key, rows.GetIndex());
+	}
+	return rows;
+}
+
 //! Measure the table a scan reads, the first time a scan of it asks in this query. It measures files, which a
 //! predicate does not change: the predicate only decides how many partitions a scan reads.
 static HiveTableSample MeasureTable(ClientContext &context, const MultiFileBindData &bind_data,
@@ -253,7 +291,7 @@ static HiveTableSample MeasureTable(ClientContext &context, const MultiFileBindD
 		}
 		auto &file = listed[measured.GetIndex()];
 		sample.file_bytes = ListedFileSize(file);
-		sample.file_rows = RowsInFile(context, bind_data, info, file);
+		sample.file_rows = MeasuredFileRows(context, bind_data, files, file);
 	} catch (std::exception &ex) {
 		// costing must not fail a query: the scan reports a directory or file it cannot read
 		ErrorData error(ex);

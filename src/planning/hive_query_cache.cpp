@@ -31,6 +31,19 @@ public:
 
 	void Clear() {
 		listings.Clear();
+		annotated_lock_guard<annotated_mutex> guard(lock);
+		file_rows.clear();
+	}
+
+	optional_idx GetFileRows(const string &key) {
+		annotated_lock_guard<annotated_mutex> guard(lock);
+		auto entry = file_rows.find(key);
+		return entry == file_rows.end() ? optional_idx() : optional_idx(entry->second);
+	}
+
+	void SetFileRows(const string &key, idx_t rows) {
+		annotated_lock_guard<annotated_mutex> guard(lock);
+		file_rows[key] = rows;
 	}
 
 	void QueryEnd(ClientContext &context) override {
@@ -53,6 +66,8 @@ public:
 
 private:
 	HiveDirectoryListings listings;
+	annotated_mutex lock;
+	unordered_map<string, idx_t> file_rows DUCKDB_GUARDED_BY(lock);
 };
 
 } // namespace
@@ -103,6 +118,15 @@ void ClearHiveListingCache(ClientContext &context) {
 	if (cache) {
 		cache->Clear();
 	}
+}
+
+optional_idx FindCachedFileRows(ClientContext &context, const string &key) {
+	auto cache = context.GetContext().GetRegisteredState().Get<HiveListingCache>(HIVE_LISTING_CACHE);
+	return cache ? cache->GetFileRows(key) : optional_idx();
+}
+
+void CacheFileRows(ClientContext &context, const string &key, idx_t rows) {
+	context.GetContext().GetRegisteredState().GetOrCreate<HiveListingCache>(HIVE_LISTING_CACHE)->SetFileRows(key, rows);
 }
 
 shared_ptr<HiveQueryCache> HiveQueryCache::Get(ClientContext &context) {
